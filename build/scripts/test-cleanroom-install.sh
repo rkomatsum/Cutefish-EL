@@ -128,5 +128,52 @@ if run 'ls /etc/yum.repos.d/ 2>/dev/null | grep -qi epel'; then
     exit 1
 fi
 
-echo "==> OK: all ${#PACKAGES[@]} top-level packages installed clean-room, gpgcheck=1, repo_gpgcheck=1, no EPEL."
+# Final-review fix, finding I6: these checks used to only ever run by hand,
+# in an uncommitted temporarily-modified copy of this script, during the
+# Plan 2 task that first produced cutefish-el-defaults. They are now a
+# permanent part of this gate, exactly like every other check above --
+# clear FATAL message and non-zero exit on any failure.
+
+echo "==> Verifying display-manager.service points at sddm.service"
+DM_TARGET="$(run 'readlink -f /etc/systemd/system/display-manager.service')"
+if [[ "${DM_TARGET}" != "/usr/lib/systemd/system/sddm.service" ]]; then
+    echo "FATAL: /etc/systemd/system/display-manager.service does not resolve to sddm.service (got: '${DM_TARGET}')" >&2
+    exit 1
+fi
+echo "    OK: display-manager.service -> ${DM_TARGET}"
+
+echo "==> Verifying default.target points at graphical.target"
+DEFAULT_TARGET="$(run 'readlink -f /etc/systemd/system/default.target')"
+if [[ "${DEFAULT_TARGET}" != "/usr/lib/systemd/system/graphical.target" ]]; then
+    echo "FATAL: /etc/systemd/system/default.target does not resolve to graphical.target (got: '${DEFAULT_TARGET}')" >&2
+    exit 1
+fi
+echo "    OK: default.target -> ${DEFAULT_TARGET}"
+
+echo "==> Verifying a real new user account picks up the correct skel services.conf"
+if ! run 'useradd -m i6checkuser'; then
+    echo "FATAL: useradd -m i6checkuser failed in the clean-room container" >&2
+    exit 1
+fi
+SERVICES_CONF="$(run 'cat /home/i6checkuser/.config/cutefish/services.conf' || true)"
+if [[ -z "${SERVICES_CONF}" ]]; then
+    echo "FATAL: /home/i6checkuser/.config/cutefish/services.conf is missing or empty for the new user" >&2
+    exit 1
+fi
+echo "--- /home/i6checkuser/.config/cutefish/services.conf ---"
+echo "${SERVICES_CONF}"
+echo "----------------------------------------------------------"
+
+echo "==> Verifying services.conf uses the real settings key (Font=, not SystemFontName=)"
+if ! grep -qxF "Font=Noto Sans" <<<"${SERVICES_CONF}"; then
+    echo "FATAL: services.conf does not contain the literal line 'Font=Noto Sans' -- the C1 font-key fix regressed" >&2
+    exit 1
+fi
+if grep -q "SystemFontName" <<<"${SERVICES_CONF}"; then
+    echo "FATAL: services.conf still contains the wrong 'SystemFontName' key -- the C1 font-key fix regressed" >&2
+    exit 1
+fi
+echo "    OK: services.conf carries the real Font= key, and the wrong SystemFontName= key is gone"
+
+echo "==> OK: all ${#PACKAGES[@]} top-level packages installed clean-room, gpgcheck=1, repo_gpgcheck=1, no EPEL, and all I6 post-install checks passed."
 exit 0
