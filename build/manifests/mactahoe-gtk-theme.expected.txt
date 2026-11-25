@@ -1,0 +1,3 @@
+/usr/share/themes/MacTahoe-Dark
+/usr/share/themes/MacTahoe-Dark-hdpi
+/usr/share/themes/MacTahoe-Dark-xhdpi
