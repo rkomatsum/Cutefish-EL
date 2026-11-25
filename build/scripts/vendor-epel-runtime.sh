@@ -46,13 +46,35 @@ MANIFEST_DIR="${BUILD_DIR}/manifests"
 mkdir -p "${REPO_STAGING}/x86_64" "${REPO_STAGING}/noarch" "${MANIFEST_DIR}"
 
 IMAGE="cutefish-el-rpmbuild:latest"
-SEEDS="ffmpeg-free highway abseil-cpp libheif libjxl libseat lzfse-libs"
+SEEDS="ffmpeg-free highway abseil-cpp libheif libjxl libseat lzfse-libs sddm"
+
+# Names that the BFS below would otherwise discover as genuine EPEL-only
+# transitive dependents, but that are deliberately excluded from the
+# vendored closure. Each entry here is a package that is only reachable as
+# an alternative provider of some virtual capability that a different,
+# already-included package also provides -- i.e. dropping it costs nothing
+# (the capability is still satisfied) while skipping it avoids pulling in
+# dead weight.
+#
+#   - sddm-wayland-plasma: alternative provider of `sddm-greeter-displayserver`
+#     alongside sddm-wayland-generic (already in the closure via `sddm`).
+#     sddm-wayland-plasma alone drags in the ~50-package KDE Plasma stack
+#     (kwin, kscreenlocker, breeze-icon-theme, plasma-activities, etc.).
+#     Cutefish-EL ships its own compositor (cutefish-compositor) and never
+#     uses kwin, so that whole chain is zero-benefit weight this project's
+#     minimal-install goal does not want. sddm-wayland-generic is kept.
+#
+# Add further exclusions below, one name per line in this list -- no other
+# part of the script needs to change.
+EXCLUDE_NAMES="sddm-wayland-plasma"
 
 echo "==> Computing EPEL-only transitive closure for seeds: ${SEEDS}"
+echo "==> Excluding from closure: ${EXCLUDE_NAMES}"
 
 podman run --rm \
     -v "${BUILD_DIR}:/work:Z" \
     -e SEEDS="${SEEDS}" \
+    -e EXCLUDE_NAMES="${EXCLUDE_NAMES}" \
     "${IMAGE}" \
     bash -euc '
         set -euo pipefail
@@ -98,6 +120,20 @@ podman run --rm \
             [[ "${repos}" == "epel" ]]
         }
 
+        # True iff name $1 is on the deliberate exclude list (see
+        # EXCLUDE_NAMES in the outer script). Checked at the exact point a
+        # new name is considered for enqueueing, before it is ever added to
+        # in_closure or the BFS queue -- so neither the excluded name itself
+        # nor anything only reachable through its own transitive requires
+        # ever enters the closure.
+        is_excluded() {
+            local pkg="$1" x
+            for x in ${EXCLUDE_NAMES}; do
+                [[ "${pkg}" == "${x}" ]] && return 0
+            done
+            return 1
+        }
+
         declare -A in_closure=()
         declare -A visited=()
         queue=()
@@ -117,6 +153,10 @@ podman run --rm \
             reqs="$(sort -u /tmp/reqs.raw)"
             for r in ${reqs}; do
                 [[ -n "${in_closure[$r]:-}" ]] && continue
+                if is_excluded "${r}"; then
+                    echo "    - ${r} (EPEL-only, but excluded; skipped before enqueueing)" >&2
+                    continue
+                fi
                 if is_epel_only "${r}"; then
                     echo "    + ${r} (EPEL-only, via ${pkg})" >&2
                     in_closure[$r]=1
