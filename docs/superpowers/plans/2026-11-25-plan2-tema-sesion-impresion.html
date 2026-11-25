@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plan 2 — Tema por defecto, sesión SDDM, impresión, i18n y apps adicionales — Implementation Plan</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1c1c1e; --muted: #6e6e73; --accent: #0a84ff;
+    --code-bg: #f2f2f7; --border: #e5e5ea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1e; --fg: #f2f2f7; --muted: #a1a1a6; --accent: #409cff;
+      --code-bg: #2c2c2e; --border: #3a3a3c; }
+  }
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    max-width: 860px; margin: 0 auto; padding: 24px 16px 64px;
+    line-height: 1.55;
+  }
+  h1 { font-size: 1.8rem; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+  h2 { font-size: 1.35rem; margin-top: 2.2em; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  h3 { font-size: 1.08rem; margin-top: 1.6em; color: var(--accent); }
+  code { background: var(--code-bg); padding: 0.15em 0.4em; border-radius: 6px; font-size: 0.92em; }
+  pre { background: var(--code-bg); padding: 12px 16px; border-radius: 10px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  ul, ol { padding-left: 1.4em; }
+  li { margin: 0.3em 0; }
+  li.task { list-style: none; margin-left: -1.4em; display: flex; gap: 0.5em; align-items: flex-start; }
+  li.task .checkbox { flex-shrink: 0; opacity: 0.6; }
+  li.task span.done { color: var(--muted); text-decoration: line-through; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+  a { color: var(--accent); }
+  p { margin: 0.6em 0; }
+</style>
+</head>
+<body>
+<h1>Plan 2 — Tema por defecto, sesión SDDM, impresión, i18n y apps adicionales — Implementation Plan</h1>
+<p>&gt; <strong>For agentic workers:</strong> REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (<code>- [ ]</code>) syntax for tracking.</p>
+<p><strong>Goal:</strong> Extend the Cutefish-EL repo (already built, signed, and clean-room-verified in Plan 1) so that installing its packages produces a system that actually boots to a themed, usable desktop session — not just binaries on disk — plus add Firefox (package-list note) and a real vendored third-party app (ArtCraft Launcher).</p>
+<p><strong>Architecture:</strong> Three additions to the existing signed repo, each using a pattern already proven in Plan 1: (1) extend the EPEL vendor closure with <code>sddm</code> by adding it as an 8th seed to the existing <code>vendor-epel-runtime.sh</code> and re-running it; (2) a new small <code>cutefish-el-defaults</code> RPM (noarch, no <code>%build</code>) that ships <code>/etc/skel/.config/cutefish/services.conf</code> with the Tahoe-matching defaults and a <code>%post</code> that enables <code>sddm.service</code>/<code>graphical.target</code>; (3) vendor the real, pinned <code>artcraft-launcher</code> v0.20.1 release RPM the same way the EPEL closure was vendored (download, verify checksum, re-sign with our own key, add to repo) since it is a pre-built third-party binary, not something built from source. The existing <code>sign-repo.sh</code>/<code>test-cleanroom-install.sh</code> from Plan 1 are reused, not rewritten.</p>
+<p><strong>Tech Stack:</strong> RPM/<code>rpmbuild</code>, Podman (Rocky Linux 10.3 containers), the existing <code>build/scripts/*.sh</code> from Plan 1, <code>createrepo_c</code>, GnuPG.</p>
+<p><strong>Spec:</strong> <code>/home/ricardo/Nextcloud/00-IA/Cutefish-EL/Diseno-Plan2-Tema-Sesion-Impresion.md</code> (design doc this plan implements). Plan 1's artifacts this plan builds on: <code>/home/ricardo/Nextcloud/00-IA/Cutefish-EL/docs/superpowers/plans/2026-11-25-empaquetado-rpm-cutefish-el.md</code>, <code>build/cutefish-el.repo</code>, <code>build/scripts/{build-rpm.sh,verify-rpm-install.sh,vendor-epel-runtime.sh,sign-repo.sh,test-cleanroom-install.sh,build-all.sh}</code>.</p>
+<h2>Scope Check</h2>
+<p>This plan covers one coherent subsystem: "make the signed repo's contents into a bootable, themed desktop" (SDDM + defaults + printing/i18n verification + two app additions). It does not touch ISO/kickstart work (Plan 3) or re-touch any of Plan 1's 9 Cutefish component specs or 2 MacTahoe specs. Each task below produces an independently testable artifact: an extended repo a clean-room container can <code>dnf install</code> from.</p>
+<h2>Global Constraints</h2>
+<ul>
+<li>Base OS for every build and verification container: Rocky Linux 10.3, x86_64 only — same as Plan 1.</li>
+<li>All operations happen inside Rocky Linux 10.3 containers via Podman, using the existing <code>cutefish-el-rpmbuild:latest</code> image (built in Plan 1, <code>FROM rockylinux:10.3</code>) — never natively on the Debian 13 host.</li>
+<li>Cutefish's appearance settings live in <code>~/.config/cutefish/services.conf</code> (INI format, <code>cutefish::base::Settings</code> class, <code>[Appearance]</code> group) — there is no system-wide override layer; <code>/etc/skel/.config/cutefish/services.conf</code> is the only mechanism for new-user defaults on this OS.</li>
+<li>Confirmed real keys in that file (from <code>thememanager.cpp</code>): <code>Appearance/IconTheme</code> (upstream default <code>"Cutefish"</code>), <code>Appearance/CursorTheme</code> (upstream default <code>"default"</code>), <code>Appearance/AccentColor</code> (integer, upstream default <code>0</code>), <code>SystemFontName</code> (upstream default <code>"Inter"</code>), <code>SystemFixedFontName</code> (upstream default <code>"Noto Mono"</code>).</li>
+<li><code>Appearance/AccentColor</code> index-to-color mapping (confirmed in <code>cutefish-compositor/src/decoration/window_visual_style.cpp</code>): <code>0</code>=Blue <code>(51,133,255)</code>, <code>1</code>=Red, <code>2</code>=Green, <code>3</code>=Purple, <code>4</code>=Pink, <code>5</code>=Orange, <code>6</code>=Grey. Index <code>0</code> (Blue) is already the upstream default and is close enough to macOS/Tahoe's own default system blue accent — <strong>no override needed, leave <code>AccentColor</code> unset in the defaults file.</strong></li>
+<li>Confirmed in the real code: <code>ThemeManager::updateGtk3Config()</code> runs unconditionally at the end of the <code>ThemeManager</code> constructor (comment: "GTK on Wayland takes these from gsettings, not settings.ini; sync them at login") — it fires on every <code>cutefish-services</code> startup, i.e. every session start. No first-login script is needed for GTK sync to pick up defaults placed in <code>/etc/skel</code>.</li>
+<li><code>sddm</code> package: version <code>sddm-0.21.0-9.el10_1</code>, repo <code>epel</code> only (not AppStream/BaseOS/CRB). Confirmed Wayland-capable via real package contents: <code>/etc/sddm/wayland-session</code>, <code>/usr/bin/sddm-greeter-qt6</code>, <code>/usr/libexec/sddm-helper-start-wayland</code> (Qt6-based).</li>
+<li>The <code>sddm</code> RPM ships no systemd preset file — confirmed <code>systemctl enable sddm.service</code> and <code>systemctl set-default graphical.target</code> both work via pure symlink manipulation even with no live systemd PID 1 connection (verified directly: creates <code>/etc/systemd/system/display-manager.service -&gt; .../sddm.service</code> and <code>/etc/systemd/system/default.target -&gt; .../graphical.target</code>), so both are safe to run from an RPM <code>%post</code> scriptlet during a chroot-style install.</li>
+<li>Icon theme default: <code>MacTahoe-light</code> — confirmed real via Plan 1's Task 12 manifest: <code>/usr/share/icons/MacTahoe-light/index.theme</code> exists as its own directory with its own <code>index.theme</code>, not an invented name.</li>
+<li><code>CursorTheme</code>: leave unset (upstream default <code>"default"</code>) — MacTahoe does not ship a separately-named cursor theme (cursor assets live embedded inside <code>MacTahoe-light/cursors*</code>, not under their own theme name); naming one correctly is out of scope for this plan.</li>
+<li>Font gap (controller's call from the design doc): the upstream default <code>SystemFontName=Inter</code> has no package in Rocky 10.3/EPEL/CRB. Set <code>SystemFontName=Noto Sans</code> instead (package <code>google-noto-sans-fonts</code>, confirmed available in AppStream) rather than packaging Inter ourselves.</li>
+<li>Printing packages <code>cups</code>, <code>cups-filters</code>, <code>ghostscript</code>, <code>hplip</code> are all in AppStream — no EPEL vendoring needed for any of them.</li>
+<li>No printer-configuration GUI exists in Cutefish and none is built here — CUPS's own web admin (<code>http://localhost:631</code>) plus CLI tools (<code>lpadmin</code>, <code>lpoptions</code>, HPLIP's own <code>hp-setup</code>/<code>hp-probe</code>) are the only configuration path, consistent with the project's minimal-footprint goal (no browser is in the package set).</li>
+<li>Firefox: already in AppStream (<code>firefox-153.7.0-1.el10_3</code>) — no packaging work, just a line in the final package-list manifest this plan produces for Plan 3 to consume.</li>
+<li><code>artcraft-launcher</code>: pinned to release <code>v0.20.1</code>, commit <code>bbc4d524f32c7d126308950b1309403044a40ffa</code>, published 2026-11-25. Exact asset: <code>artcraft-launcher-0.20.1-linux-x86_64.rpm</code>, URL <code>https://github.com/storytold/craft-launcher/releases/download/v0.20.1/artcraft-launcher-0.20.1-linux-x86_64.rpm</code>, SHA-256 <code>ac2755d7751c425675dc30f570312e2173021469bfab89ab71673eb591bfdea2</code> (independently verified against this exact file, and matches GitHub's own API-reported digest). License <code>MIT OR Apache-2.0</code> — redistributable; only the "ArtCraft" name/logo are trademarked and must stay unmodified (we are not modifying them). Confirmed via the real package: <code>Requires: glibc &gt;= 2.35</code> (Rocky 10.3 ships <code>glibc-2.39-147.el10_3</code>, well above), plus <code>libxkbcommon(.x11)</code>, <code>libwayland-client</code>, <code>libX11(-xcb)</code>, <code>libxcb</code>, <code>libXcursor</code>, <code>libXi</code>, and <code>(libvulkan.so.1 or libEGL.so.1)</code> — all resolve from AppStream/CRB, no new EPEL dependency. Confirmed via a real <code>dnf install</code> in the build container: installs cleanly, 0 errors. This is a <strong>pre-built third-party binary RPM</strong>, not something we compile — the correct pattern is the same as EPEL vendoring (download, verify, re-sign, add to repo), not a <code>.spec</code> that builds anything.</li>
+<li>Every RPM added to the repo by this plan must end up signed with the project's own (already-rotated) GPG key, exactly like Plan 1's packages — <code>--nogpgcheck</code> is only ever a scratch exception before signing happens, never a permanent state.</li>
+</ul>
+<h2>Review Focus</h2>
+<ol>
+<li><strong>A <code>%post</code> scriptlet that calls <code>systemctl enable</code>/<code>set-default</code> behaves differently in a real chroot/offline install (Anaconda's <code>%post --nochroot</code> vs. in-chroot, or a plain <code>rpm --root</code>) than it did in this plan's own interactive container test.</strong> Already confirmed the symlink-based fallback works without a live PID 1 in this plan's test container — the task that packages this must still verify it concretely against the real built RPM, not just carry the interactive-shell finding forward as proof.</li>
+<li><strong><code>/etc/skel</code> population assumption</strong>: the plan assumes any new user created on the installed system automatically gets <code>~/.config/cutefish/services.conf</code> by the standard <code>useradd</code>/<code>/etc/skel</code> copy mechanism. This is standard RHEL-family behavior but is never exercised directly by any task unless one explicitly creates a test user and checks the file lands.</li>
+<li><strong>Extending <code>vendor-epel-runtime.sh</code>'s seed list with <code>sddm</code> could surface new EPEL-only transitive dependencies</strong> (the same failure mode Plan 1's Task 13 fix wave hardened against) that were never vetted before — the task doing this must re-run the full BFS and clean-room-without-EPEL test, not just add <code>sddm</code> to the install list and assume the existing 71-package closure already covers it.</li>
+<li><strong><code>artcraft-launcher</code>'s own release signature (<code>.rpm.asc</code>, EdDSA) is never verified against ArtCraft's own public key</strong> in this plan — only the SHA-256 reported by GitHub's API is checked. This is a real, if lower, trust bar than ideal; worth being explicit about accepting it rather than silently treating SHA-256-from-GitHub as equivalent to a real signature check.</li>
+<li><strong>The final package-list manifest this plan produces for Plan 3 must come from a real, captured <code>dnf install</code> transaction</strong> (what actually got installed in the final clean-room test), not hand-typed from the design doc's prose — a hand-typed list silently drifting from reality would only surface much later, inside Plan 3's kickstart.</li>
+</ul>
+<hr>
+<h2>Task 1: Extender el cierre de EPEL vendorizado con <code>sddm</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Modify: <code>build/scripts/vendor-epel-runtime.sh</code> (the 7-name seed list)</li>
+<li>Modify: <code>build/manifests/epel-vendor.expected.txt</code> (regenerated output, not hand-edited)</li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: the existing <code>vendor-epel-runtime.sh</code> from Plan 1 (already hardened: real BFS closure, stderr-surfaced failures, post-download completeness check).</li>
+<li>Produces: an updated <code>build/repo-staging/x86_64/</code> (and <code>noarch/</code> if applicable) containing <code>sddm</code> plus whatever new EPEL-only transitive dependencies the BFS discovers, on top of the existing 71-package closure. Later tasks and Plan 3 consume the repo as a whole, not this task's own output file directly.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Add <code>sddm</code> to the seed list in <code>build/scripts/vendor-epel-runtime.sh</code></strong></span></li>
+</ul>
+<p>Find the existing array/list of 7 seed package names (<code>ffmpeg-free highway abseil-cpp libheif libjxl libseat lzfse-libs</code>) and add <code>sddm</code> as an 8th entry. Do not change the BFS/filter/download logic itself — this task is a data change, not a logic change.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Re-run the script for real</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/vendor-epel-runtime.sh</code></p>
+<p>Expected: exits 0. The script's own stderr-checking and post-download completeness check (both added in Plan 1's fix wave) must pass without being bypassed. Compare the new <code>build/manifests/epel-vendor.expected.txt</code> against the previous one (e.g. <code>diff</code>) and confirm it's a superset — every one of the previous 71 names still present, plus <code>sddm</code> and any new transitive EPEL-only names it pulled in.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Verify the new closure installs with EPEL fully disabled</strong></span></li>
+</ul>
+<p>Run (fresh container from plain <code>rockylinux:10.3</code>, only <code>baseos</code>/<code>appstream</code>/<code>crb</code> enabled, <code>epel-release</code> never installed, confirm its absence first the same way Plan 1's Task 13 did): <code>dnf install -y --nogpgcheck &lt;every RPM in the updated build/repo-staging/x86_64/&gt;</code>.</p>
+<p>Expected: exit 0, all packages install, including <code>sddm</code> and the previous 71, with no EPEL repo present before or after.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/scripts/vendor-epel-runtime.sh build/manifests/epel-vendor.expected.txt
+git commit -m "build: extend EPEL vendor closure with sddm for Plan 2"
+</code></pre>
+<hr>
+<h2>Task 2: Paquete <code>cutefish-el-defaults</code> (tema por defecto + habilitar SDDM)</h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/cutefish-el-defaults.spec</code></li>
+<li>Create: <code>build/manifests/cutefish-el-defaults.expected.txt</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: nothing from other tasks (<code>BuildArch: noarch</code>, no compiler).</li>
+<li>Produces: <code>cutefish-el-defaults</code> RPM providing <code>/etc/skel/.config/cutefish/services.conf</code> and a <code>%post</code> scriptlet that runs <code>systemctl enable sddm.service</code> and <code>systemctl set-default graphical.target</code>. <code>Requires: sddm</code> (the package whose service this <code>%post</code> enables must actually be present). Later tasks (Task 6's final clean-room test) install this package as part of the full set.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/cutefish-el-defaults.spec</code></strong></span></li>
+</ul>
+<p><code>Name: cutefish-el-defaults</code>, <code>BuildArch: noarch</code>, <code>Version: 0.1</code>, <code>Release: 1%{?dist}</code>, no <code>Source0</code>/<code>%autosetup</code> needed (this package has no upstream source — write the one config file directly in <code>%install</code> via a heredoc or <code>install -D -m644</code>, not fetched from anywhere). <code>Requires: sddm</code> (before <code>%description</code>, per the plan-wide <code>Requires</code>-placement rule already fixed in Plan 1). <code>%files</code>: <code>%config(noreplace) /etc/skel/.config/cutefish/services.conf</code>.</p>
+<p>Content of <code>/etc/skel/.config/cutefish/services.conf</code>, written via <code>%install</code>:</p>
+<pre><code>
+[Appearance]
+IconTheme=MacTahoe-light
+SystemFontName=Noto Sans
+</code></pre>
+<p>(Exactly these two lines in the <code>[Appearance]</code> group — no <code>AccentColor</code>, no <code>CursorTheme</code>, per the Global Constraints' reasoning: the upstream defaults for both already fit or have no better candidate yet.)</p>
+<p><code>%post</code>:</p>
+<pre><code>
+systemctl enable sddm.service &gt;/dev/null 2&gt;&amp;1 || :
+systemctl set-default graphical.target &gt;/dev/null 2&gt;&amp;1 || :
+</code></pre>
+<p>(Guarded with <code>|| :</code> so a transaction running in an environment where this genuinely can't apply — e.g. a future container-only rebuild context — doesn't fail the whole package install; the real target environment already confirmed both commands succeed via symlink fallback.)</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh cutefish-el-defaults.spec</code></p>
+<p>Expected: exits 0 (the existing <code>build-rpm.sh</code> already resolves <code>BuildRequires</code> against the repo-staging scratch index — this spec has none beyond what's implicit, but the <code>Requires: sddm</code> at install time will need <code>sddm</code> present in whatever container verifies it).</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Verify the <code>%post</code> scriptlet actually runs and produces the real symlinks, against the real built RPM</strong></span></li>
+</ul>
+<p>In a fresh container with <code>sddm</code> already installed (stage <code>sddm<em>.rpm</code> from <code>build/repo-staging/</code> alongside this new RPM): <code>dnf install -y --nogpgcheck cutefish-el-defaults</em>.rpm sddm*.rpm</code>. Then check, with real pasted command output: <code>test -L /etc/systemd/system/display-manager.service &amp;&amp; readlink /etc/systemd/system/display-manager.service</code>, and <code>test -L /etc/systemd/system/default.target &amp;&amp; readlink /etc/systemd/system/default.target</code>. Expected: both symlinks exist and point at <code>sddm.service</code>/<code>graphical.target</code> respectively. This directly addresses Review Focus item 1 — the <code>%post</code> is checked against the real built RPM in a transaction, not just carried forward from the earlier interactive-shell finding.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Verify <code>/etc/skel</code> population works the way the plan assumes</strong></span></li>
+</ul>
+<p>In the same container, after installing <code>cutefish-el-defaults</code>: create a real test user (<code>useradd -m testuser</code>) and check, with real pasted output: <code>cat /home/testuser/.config/cutefish/services.conf</code>. Expected: the file exists and contains the exact two lines from Step 1. This directly addresses Review Focus item 2.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 5: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/cutefish-el-defaults.spec build/manifests/cutefish-el-defaults.expected.txt
+git commit -m "package: cutefish-el-defaults RPM (default theme config + SDDM enablement)"
+</code></pre>
+<hr>
+<h2>Task 3: Vendorizar <code>artcraft-launcher</code> v0.20.1</h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/scripts/vendor-artcraft-launcher.sh</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: nothing from other tasks (independent third-party binary).</li>
+<li>Produces: <code>artcraft-launcher-0.20.1-1.x86_64.rpm</code> staged into <code>build/repo-staging/x86_64/</code>, re-signed with the project's own key once Task 4's repo-signing step runs.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/scripts/vendor-artcraft-launcher.sh</code></strong></span></li>
+</ul>
+<p>Bash script, same defensive shape as <code>vendor-epel-runtime.sh</code> (real exit-code checks, no swallowed stderr): downloads exactly <code>https://github.com/storytold/craft-launcher/releases/download/v0.20.1/artcraft-launcher-0.20.1-linux-x86_64.rpm</code> into <code>build/repo-staging/x86_64/</code>, verifies its SHA-256 against the pinned value <code>ac2755d7751c425675dc30f570312e2173021469bfab89ab71673eb591bfdea2</code> exactly (hard-fail with a clear message naming both hashes if it doesn't match — never proceed on a mismatch), and also downloads the companion <code>artcraft-launcher-0.20.1-linux-x86_64.rpm.asc</code> alongside it purely for provenance (store it under <code>build/manifests/</code> or similar — this plan does not verify it against ArtCraft's own key, per the accepted trust-level note in Global Constraints/Review Focus item 4; just keep it on disk for a future task to use if that verification is ever added).</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Run it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/vendor-artcraft-launcher.sh</code></p>
+<p>Expected: exits 0, <code>build/repo-staging/x86_64/artcraft-launcher-0.20.1-1.x86_64.rpm</code> exists, checksum verified.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Verify it installs cleanly on its own, with real pasted output</strong></span></li>
+</ul>
+<p>In a fresh container (from <code>cutefish-el-rpmbuild:latest</code>, which already has all of AppStream/CRB enabled): <code>dnf install -y --nogpgcheck build/repo-staging/x86_64/artcraft-launcher-0.20.1-1.x86_64.rpm</code>.</p>
+<p>Expected: exits 0, no missing dependencies (already confirmed once interactively in this plan's own research — re-confirm here as this task's own evidence, not a carried-forward claim).</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/scripts/vendor-artcraft-launcher.sh
+git commit -m "build: vendor artcraft-launcher v0.20.1 into the Cutefish-EL repo"
+</code></pre>
+<hr>
+<h2>Task 4: Re-firmar e indexar el repo ampliado</h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Modify: none (reuses <code>build/scripts/sign-repo.sh</code> from Plan 1 as-is)</li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: <code>sign-repo.sh</code> (Plan 1), the now-larger <code>build/repo-staging/</code> from Tasks 1-3.</li>
+<li>Produces: a fully re-signed, re-indexed repo covering the original 11 packages + the extended EPEL closure (with <code>sddm</code>) + <code>cutefish-el-defaults</code> + <code>artcraft-launcher</code>.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Re-run the existing signing script</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/sign-repo.sh</code></p>
+<p>Expected: exits 0. This script already (per Plan 1's fix wave) clears stale <code>repodata/</code> before its own <code>createrepo_c</code> run and signs every RPM under <code>build/repo-staging/{x86_64,noarch}/</code> — it needs no code change, only a re-run now that more RPMs are staged. Confirm with <code>rpm -K</code> on <code>cutefish-el-defaults</code>'s and <code>artcraft-launcher</code>'s RPMs specifically (the two newest ones) that both show real signatures, not <code>(none)</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/repo-staging build/gpg/cutefish-el-release.asc 2&gt;/dev/null || true
+git commit -m "build: re-sign and re-index the Cutefish-EL repo with Plan 2's additions" --allow-empty
+</code></pre>
+<p>(<code>build/repo-staging/</code> is gitignored, so this commit is likely empty or only touches the public key if it somehow changed — run <code>git status</code> first and only commit if there's something real to commit; otherwise skip this step's commit and say so in the task report.)</p>
+<hr>
+<h2>Task 5: Verificar impresión e i18n, y escribir la lista final de paquetes</h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/manifests/final-package-list.txt</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: the final signed repo from Task 4.</li>
+<li>Produces: <code>build/manifests/final-package-list.txt</code>, the authoritative package list Plan 3's kickstart will consume — must be derived from a real captured <code>dnf install</code> transaction, not typed from memory (Review Focus item 5).</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Verify i18n completeness for Spanish</strong></span></li>
+</ul>
+<p>For each Cutefish component repo already cloned in this project's research containers (or re-clone at the pinned commits from Plan 1's Global Constraints if needed), run <code>msgfmt --statistics po/es.po</code> (or the equivalent <code>cmake --build build/&lt;repo&gt; --target check-translations</code> target Plan 1's design doc already documented). Capture the real output (translated/fuzzy/untranslated counts) for each component into the task report. Expected: a low or zero untranslated count; if any component shows a meaningfully incomplete <code>es.po</code>, note it plainly as a finding rather than silently passing.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Confirm the printing package set with real package metadata</strong></span></li>
+</ul>
+<p>Run (in a container with AppStream/CRB enabled): <code>dnf info cups cups-filters ghostscript hplip</code>. Confirm all four resolve from <code>appstream</code> (not <code>epel</code>), matching the Global Constraints claim. Paste the real output.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Produce <code>build/manifests/final-package-list.txt</code> from a real transaction, not from memory</strong></span></li>
+</ul>
+<p>In a fresh clean-room container (no EPEL, same as Task 6 will use), run <code>dnf install -y --assumeno &lt;the full intended package set: the 11 Plan 1 packages + sddm + cutefish-el-defaults + artcraft-launcher + firefox + cups cups-filters ghostscript hplip&gt;</code> and capture dnf's own dependency-resolution package list from the <code>--assumeno</code> dry-run output (dnf prints the full resolved transaction list — including every transitive dependency — before asking for confirmation, even with <code>--assumeno</code>). Write that captured list verbatim to <code>build/manifests/final-package-list.txt</code>, with a one-line header noting it was captured this way and the date.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/manifests/final-package-list.txt
+git commit -m "docs: capture i18n verification and the real final package list for Plan 3"
+</code></pre>
+<hr>
+<h2>Task 6: Prueba final de extremo a extremo del Plan 2</h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Modify: <code>build/scripts/test-cleanroom-install.sh</code> (extend the package list it installs)</li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: everything from Tasks 1-5.</li>
+<li>Produces: confirmation that the complete Plan 1 + Plan 2 package set installs together, with <code>gpgcheck=1</code>, with no EPEL enabled, in one transaction — this plan's own real final gate, mirroring Plan 1's Task 14.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Extend <code>build/scripts/test-cleanroom-install.sh</code>'s package list</strong></span></li>
+</ul>
+<p>Add <code>sddm cutefish-el-defaults artcraft-launcher firefox cups cups-filters ghostscript hplip</code> to the existing 11-package install command this script already runs. Do not change the script's container setup, repo-enablement, or <code>gpgcheck</code>/<code>repo_gpgcheck</code> logic — only the package list argument.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Run it for real</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/test-cleanroom-install.sh</code></p>
+<p>Expected: exits 0. Fresh <code>rockylinux:10.3</code> container, only <code>baseos</code>/<code>appstream</code>/<code>crb</code> enabled, no EPEL anywhere before or after, <code>gpgcheck=1</code> and <code>repo_gpgcheck=1</code> (no <code>--nogpgcheck</code>), the full expanded package set installs in one transaction with real signature verification passing. Paste the real output, including the final package count.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Spot-check the two new RPM-level additions inside the installed container</strong></span></li>
+</ul>
+<p>With real pasted output: <code>rpm -q cutefish-el-defaults artcraft-launcher sddm</code>, and <code>readlink /etc/systemd/system/display-manager.service /etc/systemd/system/default.target</code>, and <code>cat /etc/skel/.config/cutefish/services.conf</code>. Expected: all present and correct, confirming Task 2's <code>%post</code> effects and defaults file survived the full combined-transaction install, not just Task 2's own isolated test.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/scripts/test-cleanroom-install.sh
+git commit -m "build: Plan 2 final end-to-end clean-room gate — SDDM, defaults, printing, artcraft-launcher, firefox"
+</code></pre>
+</body>
+</html>

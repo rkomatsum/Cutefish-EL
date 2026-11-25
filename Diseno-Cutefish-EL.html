@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Estado del proyecto Cutefish-EL</title>
+<title>Diseño: Cutefish-EL</title>
 <style>
   :root {
     --bg: #ffffff; --fg: #1c1c1e; --muted: #6e6e73; --accent: #0a84ff;
@@ -27,6 +27,9 @@
   pre code { background: none; padding: 0; }
   ul, ol { padding-left: 1.4em; }
   li { margin: 0.3em 0; }
+  li.task { list-style: none; margin-left: -1.4em; display: flex; gap: 0.5em; align-items: flex-start; }
+  li.task .checkbox { flex-shrink: 0; opacity: 0.6; }
+  li.task span.done { color: var(--muted); text-decoration: line-through; }
   hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
   a { color: var(--accent); }
   p { margin: 0.6em 0; }

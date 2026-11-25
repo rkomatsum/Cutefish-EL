@@ -1,0 +1,568 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Empaquetado RPM de Cutefish-EL (Plan 1 de 3) — Implementation Plan</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1c1c1e; --muted: #6e6e73; --accent: #0a84ff;
+    --code-bg: #f2f2f7; --border: #e5e5ea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1e; --fg: #f2f2f7; --muted: #a1a1a6; --accent: #409cff;
+      --code-bg: #2c2c2e; --border: #3a3a3c; }
+  }
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    max-width: 860px; margin: 0 auto; padding: 24px 16px 64px;
+    line-height: 1.55;
+  }
+  h1 { font-size: 1.8rem; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+  h2 { font-size: 1.35rem; margin-top: 2.2em; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  h3 { font-size: 1.08rem; margin-top: 1.6em; color: var(--accent); }
+  code { background: var(--code-bg); padding: 0.15em 0.4em; border-radius: 6px; font-size: 0.92em; }
+  pre { background: var(--code-bg); padding: 12px 16px; border-radius: 10px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  ul, ol { padding-left: 1.4em; }
+  li { margin: 0.3em 0; }
+  li.task { list-style: none; margin-left: -1.4em; display: flex; gap: 0.5em; align-items: flex-start; }
+  li.task .checkbox { flex-shrink: 0; opacity: 0.6; }
+  li.task span.done { color: var(--muted); text-decoration: line-through; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+  a { color: var(--accent); }
+  p { margin: 0.6em 0; }
+</style>
+</head>
+<body>
+<h1>Empaquetado RPM de Cutefish-EL (Plan 1 de 3) — Implementation Plan</h1>
+<p>&gt; <strong>For agentic workers:</strong> REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (<code>- [ ]</code>) syntax for tracking.</p>
+<p><strong>Goal:</strong> Produce a signed, offline-installable custom DNF repo containing RPMs for the full required Cutefish desktop stack + MacTahoe theming, such that a clean Rocky Linux 10.3 container with only BaseOS/AppStream/CRB + this repo enabled (no EPEL, no network) can <code>dnf install</code> the complete "Cutefish-EL Desktop" package set successfully.</p>
+<p><strong>Architecture:</strong> Each Cutefish component (already proven to compile on Rocky 10.3 in the pre-plan spike — see <code>Estado.md</code>) gets its own <code>.spec</code> built from a shared CMake-component pattern inside a reproducible Rocky 10 container image. <code>install_manifest.txt</code> files already captured from the spike (<code>build/manifests/*.txt</code>) are the ground truth for each spec's <code>%files</code>. MacTahoe's two theme repos get their own specs that drive their existing <code>install.sh</code> into system paths. EPEL-only runtime dependencies are vendored (copied, not left as a live EPEL dependency) into the same repo. The repo is signed with a project GPG key and verified end-to-end in a throwaway container before this plan is considered done.</p>
+<p><strong>Tech Stack:</strong> RPM/<code>rpmbuild</code>, CMake/Ninja, Podman (Rocky Linux 10.3 containers), <code>createrepo_c</code>, GnuPG.</p>
+<p><strong>Spec:</strong> <code>/home/ricardo/Nextcloud/00-IA/Cutefish-EL/Diseno-Cutefish-EL.md</code> (design doc this plan implements). Build evidence and exact dependency/package mappings: <code>/home/ricardo/Nextcloud/00-IA/Cutefish-EL/Estado.md</code>. Captured install manifests: <code>/home/ricardo/Nextcloud/00-IA/Cutefish-EL/build/manifests/*.txt</code>.</p>
+<p><strong>This is Plan 1 of 3</strong> (the design doc covers more ground than one plan should — see Scope Check below). Plan 2 (tema por defecto + impresión/i18n) and Plan 3 (remaster de ISO) depend on this plan's repo existing, and are written separately once this one is done.</p>
+<h2>Scope Check</h2>
+<p>The design doc (<code>Diseno-Cutefish-EL.md</code>) covers three largely independent subsystems: (1) RPM packaging of the Cutefish stack + MacTahoe themes into a signed repo — <strong>this plan</strong>; (2) wiring MacTahoe as the default theme, SDDM session launch, and printing/i18n verification — depends on (1)'s artifacts, planned separately; (3) the actual <code>xorriso</code> ISO remaster — depends on (1) and (2)'s artifacts, planned separately. Each produces working, testable output on its own: this plan's output is a repo a container can <code>dnf install</code> from.</p>
+<h2>Global Constraints</h2>
+<ul>
+<li>Base OS for every build and every verification container: Rocky Linux 10.3, x86_64 only.</li>
+<li>All builds happen inside Rocky Linux 10 containers via Podman — never natively on the Debian 13 build host.</li>
+<li>CMake install prefix for every Cutefish component: <code>/usr</code> exactly (hard requirement from upstream docs — the compositor trusts programs by their <code>/usr/bin</code> paths).</li>
+<li>Repos enabled at build time: <code>baseos</code>, <code>appstream</code>, <code>crb</code> (<code>dnf config-manager --set-enabled crb</code>), <code>epel</code> (<code>epel-release</code>). CRB and EPEL are build-time only; the installed target system must not require either.</li>
+<li>Any EPEL-only <em>runtime</em> library this stack needs must be re-hosted (copied) into the Cutefish-EL repo itself — never left as a live <code>epel</code> dependency on the installed system.</li>
+<li>The Cutefish-EL repo is GPG-signed with a project-owned key; nothing in this plan uses <code>--nogpgcheck</code> or <code>gpgcheck=0</code> as a permanent setting (only as a scratch step before the key exists, explicitly called out where used).</li>
+<li>Scope of packages this plan produces: <code>cutefish-toolkit</code>, <code>cutefish-framework</code>, <code>cutefish-core</code>, <code>cutefish-compositor</code>, <code>cutefish-filemanager</code>, <code>cutefish-settings</code>, <code>xdg-desktop-portal-cutefish</code>, <code>cutefish-icons</code>, <code>cutefish-wallpapers</code>, <code>mactahoe-gtk-theme</code>, <code>mactahoe-icon-theme</code>, plus vendored EPEL runtime libraries. <code>terminal</code> and <code>cutefish-dm</code> are explicitly out of scope for this plan (design doc: conditional/deferred).</li>
+<li>Pinned commit SHAs (exact, from the spike's clones — used as <code>%global commit</code> in every spec, no floating branches):</li>
+<li><code>cutefish-toolkit</code>: <code>111537ff7c6a92f41dcd96ca60f53cacc83b770c</code></li>
+<li><code>cutefish-framework</code>: <code>14c7d5788a48930bf980d84164bdf9721f379e33</code></li>
+<li><code>cutefish-core</code>: <code>a4c62455ff628dda79d6650bae7be2eddce05099</code></li>
+<li><code>cutefish-compositor</code>: <code>ee710a6b869997a06b7cb25917285fdf551bb187</code></li>
+<li><code>filemanager</code>: <code>3887a8548995affa96281631ead5eb9915e0c98b</code></li>
+<li><code>icons</code>: <code>79e92537a2c67d7023db9fd9395b36f09de18218</code></li>
+<li><code>wallpapers</code>: <code>d0e37fb7e9a6498b0d5f31c51a7df3facbae15c9</code></li>
+<li><code>settings</code>: <code>ea2b36b596c75c3b9eebbdab1d6f2a166b8d5dbb</code></li>
+<li><code>xdg-desktop-portal-cutefish</code>: <code>19765bcce46880e36a8cfb6b7bdcc6bd09076b59</code></li>
+<li><code>MacTahoe-gtk-theme</code>: <code>1e45e19f510edb8cde18fa84d6cd5319f60b086b</code></li>
+<li><code>MacTahoe-icon-theme</code>: <code>839848b9a8a38a92a6936e30c4abe35cc6f2546d</code></li>
+<li><code>cutefish-toolkit</code>'s and <code>cutefish-framework</code>'s <code>%build</code> steps need network access (<code>scripts/fetch-skia.sh</code>, <code>scripts/fetch-pdfium.sh</code> each <code>git clone</code> from Google's source servers) — a deliberate deviation from Fedora packaging convention, acceptable because this is our own unofficial repo, not an official Rocky/EPEL submission.</li>
+<li>Versioning convention for every spec in this plan: <code>Version: 0.1</code>, <code>Release: 1%{?dist}</code>, <code>%global commit &lt;pinned sha&gt;</code>, <code>%global shortcommit %(c=%{commit}; echo ${c:0:12})</code>, <code>Source0: https://github.com/&lt;org&gt;/&lt;repo&gt;/archive/%{commit}/&lt;repo&gt;-%{shortcommit}.tar.gz</code>, <code>%autosetup -n &lt;repo&gt;-%{commit}</code>.</li>
+</ul>
+<h2>Review Focus</h2>
+<ol>
+<li><strong>A component's RPM builds, but <code>find_package(CutefishX REQUIRED)</code> fails for a dependent package built from the RPM (not from the in-place build tree).</strong> The spike always ran <code>cmake --install</code> straight after <code>cmake --build</code> in the same tree, which never exercises "install this RPM on a clean system, then build something that depends on it." Task 1's verification harness installs from the built <code>.rpm</code> into a <em>fresh</em> container before any dependent spec is built, which is exactly the condition that would expose this.</li>
+<li><strong>A <code>%files</code> line misses a path that exists in the real <code>install_manifest.txt</code>/filelist, so <code>rpmbuild</code> either fails on "unpackaged files" or (worse) silently builds a package missing a runtime file.</strong> Every component task's <code>%files</code> step is written against the real captured manifest in <code>build/manifests/</code>, and the verification step diffs the installed file set against that manifest rather than against a guess.</li>
+<li><strong>The MacTahoe theme specs, built by driving <code>install.sh</code>, land files with the wrong ownership/mode because <code>install.sh</code> was written for <code>$HOME</code>, not <code>%buildroot</code>.</strong> Task 11/12 verification explicitly checks <code>rpm -qlvp</code> output for <code>root/root</code> ownership and sane modes (not world-writable), not just "the files exist."</li>
+<li><strong>A vendored EPEL runtime package has its own further EPEL-only dependency that wasn't individually identified (e.g. <code>ffmpeg-free</code> pulling in another EPEL-only codec library), so the final "install from our repo alone" test fails on a resolver error.</strong> Task 13 resolves the <em>transitive</em> closure via <code>dnf repoquery --requires --resolve</code>, not just the names already named in <code>Estado.md</code>, specifically to catch this.</li>
+<li><strong>The repo is built and signed, but a clean container configured with only our repo (and Rocky's own repos, no EPEL) can't actually <code>dnf install</code> the full package set because of a signing/trust mismatch (key not imported, or a package accidentally left unsigned).</strong> Task 14 is exactly this end-to-end clean-room test, run with <code>gpgcheck=1</code> and no <code>--nogpgcheck</code>, as the plan's final gate.</li>
+</ul>
+<hr>
+<h2>Task 1: Entorno de build reproducible + arnés de verificación</h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/Containerfile.rpmbuild</code></li>
+<li>Create: <code>build/scripts/build-rpm.sh</code></li>
+<li>Create: <code>build/scripts/verify-rpm-install.sh</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Produces: a local container image tagged <code>cutefish-el-rpmbuild:latest</code>; <code>build-rpm.sh &lt;spec-path&gt;</code> → drops built RPM(s) into <code>build/repo-staging/{x86_64,noarch}/</code>; <code>verify-rpm-install.sh &lt;rpm-path&gt;... &lt;manifest-path&gt;</code> → exits 0 if a <strong>fresh</strong> container can install the RPM(s) and every path in <code>&lt;manifest-path&gt;</code> (one path per line, <code>/usr/...</code> style, matching the captured <code>build/manifests/*.txt</code> format) exists afterward via <code>rpm -ql</code>; exits non-zero with the first missing/extra path otherwise.</li>
+<li>Consumes: nothing from other tasks (this is the foundation).</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/Containerfile.rpmbuild</code></strong></span></li>
+</ul>
+<p><code>FROM docker.io/library/rockylinux:10</code>, then: enable <code>crb</code> (<code>dnf -y install dnf-plugins-core &amp;&amp; dnf config-manager --set-enabled crb</code>), install <code>epel-release</code>, then <code>dnf -y install</code> the full accumulated package list from <code>Estado.md</code>'s "Mapeo de dependencias" section: <code>rpm-build rpmdevtools gnupg2 createrepo_c git clang clang++ gcc gcc-c++ cmake ninja-build python3 pkgconf-pkg-config gettext minisign wayland-devel wayland-protocols-devel mesa-libEGL-devel mesa-libGLES-devel mesa-libgbm-devel fontconfig-devel libxkbcommon-devel systemd-devel libicu-devel libpng-devel libwebp-devel libtiff-devel libheif-devel libjxl-devel freetype-devel harfbuzz-devel libjpeg-turbo-devel zlib-ng-compat-devel expat-devel pipewire-devel lcms2-devel openjpeg2-devel highway-devel abseil-cpp-devel libva-devel libdrm-devel ffmpeg-free-devel libseat-devel libinput-devel libudev-devel pam-devel libxcb-devel xcb-util-devel fuse3-devel libssh-devel libsmbclient-devel libmtp-devel libzip-devel libarchive-devel lzfse-devel xz-devel libXcursor-devel libXfixes-devel sassc libxml2</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build and sanity-check the image</strong></span></li>
+</ul>
+<p>Run: <code>podman build -t cutefish-el-rpmbuild -f build/Containerfile.rpmbuild build/</code></p>
+<p>Then: <code>podman run --rm cutefish-el-rpmbuild rpmbuild --version &amp;&amp; podman run --rm cutefish-el-rpmbuild createrepo_c --version</code></p>
+<p>Expected: both print a version string, exit 0.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Write <code>build/scripts/build-rpm.sh</code></strong></span></li>
+</ul>
+<p>Bash script: takes one argument (a <code>.spec</code> path relative to <code>build/specs/</code>). Sets up <code>~/rpmbuild/{SOURCES,SPECS,RPMS,SRPMS,BUILD}</code> inside a container started from <code>cutefish-el-rpmbuild</code> with <code>build/</code> bind-mounted at <code>/work</code>, downloads/stages the spec's <code>Source0</code> if not already cached under <code>build/sources-cache/</code>. <strong>Before calling <code>rpmbuild</code>, runs <code>dnf -y install $(rpmspec -q --buildrequires /work/specs/&lt;name&gt;.spec | awk '{print $1}')</code></strong> inside the same container — this resolves each spec's actual <code>BuildRequires</code> from its own text, rather than relying only on the Containerfile's baked-in list (Step 1's list is a cache-warming convenience so this step usually installs nothing new; it is not the only source of build dependencies, precisely so a spec like Task 11/12's, which needs packages Step 1 didn't anticipate, still builds). Then runs <code>rpmbuild -ba --define "_topdir /root/rpmbuild" --define "_sourcedir /work/sources-cache" /work/specs/&lt;name&gt;.spec</code>, then copies everything under <code>/root/rpmbuild/RPMS/</code> and <code>/root/rpmbuild/SRPMS/</code> out to <code>build/repo-staging/</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Write <code>build/scripts/verify-rpm-install.sh</code></strong></span></li>
+</ul>
+<p>Bash script: takes one or more <code>.rpm</code> paths followed by one <code>manifest.txt</code> path. Starts a <strong>fresh</strong> container from <code>cutefish-el-rpmbuild</code> (no state from any previous build), copies the RPM(s) in, runs <code>dnf install -y --nogpgcheck /path/to/*.rpm</code> (the <code>--nogpgcheck</code> here is explicitly scratch-only — Task 14 is the one real signed install test), then for each line in the manifest runs <code>rpm -ql &lt;associated-package&gt;</code> and <code>grep -qxF "&lt;line&gt;" </code>; any missing line prints it and the script exits 1; prints <code>OK: N/N paths present</code> and exits 0 otherwise.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 5: Verify the harness script is syntactically valid</strong></span></li>
+</ul>
+<p>Run: <code>bash -n build/scripts/build-rpm.sh &amp;&amp; bash -n build/scripts/verify-rpm-install.sh</code></p>
+<p>Expected: no output, exit 0 (there is nothing to install yet, so this is the only check possible at this step — Task 2 exercises both scripts for real).</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 6: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/Containerfile.rpmbuild build/scripts/build-rpm.sh build/scripts/verify-rpm-install.sh
+git commit -m "build: reproducible Rocky 10 RPM build image and verification harness"
+</code></pre>
+<hr>
+<h2>Task 2: <code>cutefish-toolkit.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/cutefish-toolkit.spec</code></li>
+<li>Reference (already captured, read-only): <code>build/manifests/cutefish-toolkit.install_manifest.txt</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: <code>build/scripts/build-rpm.sh</code>, <code>build/scripts/verify-rpm-install.sh</code> (Task 1).</li>
+<li>Produces: <code>cutefish-toolkit-0.1-1.&lt;dist&gt;.x86_64.rpm</code> providing <code>/usr/lib64/libcutefish-toolkit.so.1<em></code>, <code>/usr/lib64/libcutefish-toolkit-base.so.1</em></code>, <code>/usr/lib64/cmake/CutefishToolkit<em>/</code> (needed by every other component's <code>find_package(CutefishToolkit REQUIRED)</code>), <code>/usr/include/cutefish-toolkit</em>/</code>, <code>/usr/share/locale/*/LC_MESSAGES/cutefish-toolkit.mo</code>. This is the dependency every later task's spec declares via <code>BuildRequires: cutefish-toolkit-devel</code> (a <code>-devel</code> subpackage holding the headers + cmake files) and <code>Requires: cutefish-toolkit</code>.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/cutefish-toolkit.spec</code></strong></span></li>
+</ul>
+<p>Header per the Global Constraints versioning convention, <code>Name: cutefish-toolkit</code>, <code>Source0</code> pinned to commit <code>111537ff7c6a92f41dcd96ca60f53cacc83b770c</code>.</p>
+<p><code>BuildRequires:</code> the full <code>cutefish-toolkit</code> list from <code>Estado.md</code> plus <code>clang clang++ ninja-build python3 git</code> (needed by <code>scripts/fetch-skia.sh</code> and the Skia build itself).</p>
+<p><code>%build</code>: <code>bash scripts/fetch-skia.sh</code> (network access — see Global Constraints), then <code>%cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -G Ninja</code> / <code>%cmake_build</code>.</p>
+<p><code>%install</code>: <code>%cmake_install</code>.</p>
+<p>Split into two subpackages: base <code>cutefish-toolkit</code> (the two <code>.so.1<em></code> runtime libraries + <code>%{_datadir}/locale/</em>/LC_MESSAGES/cutefish-toolkit.mo</code>) and <code>cutefish-toolkit-devel</code> (<code>%{_includedir}/cutefish-toolkit<em>/</code>, <code>%{_libdir}/libcutefish-toolkit</em>.so</code> unversioned symlinks, <code>%{_libdir}/cmake/CutefishToolkit*/</code>). Standard Fedora convention, used consistently by every later task in this plan: the <strong><code>-devel</code> subpackage declares <code>Requires: cutefish-toolkit%{?_isa} = %{version}-%{release}</code></strong> (devel depends on the runtime base package it extends) — never the reverse, which would be backwards and risks a circular dependency once other <code>-devel</code> packages reference each other. Cross-check every path against <code>build/manifests/cutefish-toolkit.install_manifest.txt</code> before finalizing — every line in that file must be covered by exactly one <code>%files</code> entry across the two subpackages.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh cutefish-toolkit.spec</code></p>
+<p>Expected: exits 0; <code>build/repo-staging/x86_64/cutefish-toolkit-0.1-1.<em>.rpm</code> and <code>cutefish-toolkit-devel-0.1-1.</em>.rpm</code> exist.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Verify install in a fresh container against the real manifest</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/verify-rpm-install.sh build/repo-staging/x86_64/cutefish-toolkit*.rpm build/manifests/cutefish-toolkit.install_manifest.txt</code></p>
+<p>Expected: <code>OK: N/N paths present</code>, exit 0.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/cutefish-toolkit.spec
+git commit -m "package: cutefish-toolkit RPM (base + devel)"
+</code></pre>
+<hr>
+<h2>Task 3: <code>cutefish-framework.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/cutefish-framework.spec</code></li>
+<li>Reference: <code>build/manifests/cutefish-framework.install_manifest.txt</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: <code>cutefish-toolkit-devel</code> (Task 2).</li>
+<li>Produces: <code>cutefish-framework</code> RPM(s) providing the 14 client libraries seen in the manifest (<code>libcutefish-accounts-client</code>, <code>-appearance-client</code>, <code>-audio-client</code>, <code>-bluez-client</code>, <code>-display-client</code>, <code>-files</code>, <code>-files-thumbnails</code>, <code>-fprint-client</code>, <code>-networkmanager-client</code>, <code>-packagekit-client</code>, <code>-pdf</code>, <code>-powerprofiles-client</code>, <code>-timedate-client</code>, <code>-upower-client</code>) plus <code>%{_includedir}/cutefish/</code>, <code>%{_libdir}/cmake/*</code> entries, locale <code>.mo</code> files. Declares <code>BuildRequires: cutefish-toolkit-devel</code>, and a <code>cutefish-framework-devel</code> subpackage mirroring Task 2's split (headers + cmake exports), <code>Requires: cutefish-toolkit%{?_isa}</code> on the runtime package (the client libraries link against the toolkit).</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/cutefish-framework.spec</code></strong></span></li>
+</ul>
+<p>Same pattern as Task 2. Pinned commit <code>14c7d5788a48930bf980d84164bdf9721f379e33</code>. <code>%build</code> runs <code>bash scripts/fetch-pdfium.sh</code> first (network — see Global Constraints) before <code>%cmake</code>/<code>%cmake_build</code>. <code>BuildRequires</code> adds the <code>cutefish-framework</code>-specific set from <code>Estado.md</code> (<code>pipewire-devel</code>, <code>lcms2-devel</code>, <code>openjpeg2-devel</code>, <code>highway-devel</code>, <code>abseil-cpp-devel</code>) on top of the toolkit's own list and <code>cutefish-toolkit-devel</code>. Split runtime/<code>-devel</code> as in Task 2, cross-checked line-by-line against <code>build/manifests/cutefish-framework.install_manifest.txt</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh cutefish-framework.spec</code></p>
+<p>Expected: exit 0, RPMs present in <code>build/repo-staging/x86_64/</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span>**Step 3: Verify install in a fresh container that only has <code>cutefish-toolkit*</code> pre-staged**</span></li>
+</ul>
+<p>Run: <code>bash build/scripts/verify-rpm-install.sh build/repo-staging/x86_64/cutefish-toolkit<em>.rpm build/repo-staging/x86_64/cutefish-framework</em>.rpm build/manifests/cutefish-framework.install_manifest.txt</code></p>
+<p>Expected: <code>OK: N/N paths present</code> — this specifically exercises Review Focus item 1 (RPM-to-RPM <code>find_package</code> resolution, not build-tree resolution).</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/cutefish-framework.spec
+git commit -m "package: cutefish-framework RPM (base + devel)"
+</code></pre>
+<hr>
+<h2>Task 4: <code>cutefish-core.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/cutefish-core.spec</code></li>
+<li>Reference: <code>build/manifests/cutefish-core.install_manifest.txt</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: <code>cutefish-toolkit-devel</code> (Task 2).</li>
+<li>Produces: <code>cutefish-core</code> RPM providing <code>/usr/bin/{cutefish-appruntime,cutefish-polkit-agent,cutefish-services,cutefish-session,cutefish-wayland-session}</code>, <code>/usr/libexec/{cutefish-applications-folder,cutefish-locales,cutefish-privacy,cutefish-screenrecorder}</code>, <code>/usr/lib/systemd/{system/cutefish-<em>.service,user/xdg-document-portal.service.d/cutefish-session.conf}</code>, <code>/usr/lib/udev/rules.d/60-cutefish-</em>.rules</code>, <code>/usr/lib/modules-load.d/cutefish-ddc.conf</code>, <code>/usr/share/wayland-sessions/cutefish-wayland.desktop</code>, <code>/usr/share/applications/<em></code>, <code>/usr/share/dbus-1/</em></code>, <code>/usr/share/polkit-1/<em></code>, <code>/usr/share/locale/</em></code>. One <code>%config(noreplace)</code> entry: <code>/etc/fonts/conf.d/56-cutefish-sans.conf</code>.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/cutefish-core.spec</code></strong></span></li>
+</ul>
+<p>Pinned commit <code>a4c62455ff628dda79d6650bae7be2eddce05099</code>. <code>BuildRequires</code> adds <code>libva-devel libdrm-devel ffmpeg-free-devel</code> (the screen recorder's <code>libavcodec;libavformat;libavutil;libswscale</code> + <code>libva</code> + <code>libdrm</code>, confirmed resolvable by <code>ffmpeg-free-devel</code> alone per <code>Estado.md</code>) on top of <code>cutefish-toolkit-devel</code>. No subpackage split needed (no other component links against <code>cutefish-core</code>'s own libraries per the manifest — it only produces binaries/services). <code>%files</code> mirrors the top-level dirs listed above; <code>/etc/fonts/conf.d/56-cutefish-sans.conf</code> marked <code>%config(noreplace)</code>. Cross-check every line in <code>build/manifests/cutefish-core.install_manifest.txt</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh cutefish-core.spec</code></p>
+<p>Expected: exit 0.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span>**Step 3: Verify install in a fresh container with <code>cutefish-toolkit*</code> pre-staged**</span></li>
+</ul>
+<p>Run: <code>bash build/scripts/verify-rpm-install.sh build/repo-staging/x86_64/cutefish-toolkit<em>.rpm build/repo-staging/x86_64/cutefish-core</em>.rpm build/manifests/cutefish-core.install_manifest.txt</code></p>
+<p>Expected: <code>OK: N/N paths present</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/cutefish-core.spec
+git commit -m "package: cutefish-core RPM"
+</code></pre>
+<hr>
+<h2>Task 5: <code>cutefish-compositor.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/cutefish-compositor.spec</code></li>
+<li>Reference: <code>build/manifests/cutefish-compositor.install_manifest.txt</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: <code>cutefish-toolkit-devel</code> (Task 2).</li>
+<li>Produces: <code>cutefish-compositor</code> RPM providing <code>/usr/bin/{cutefish-compositor,cutefish-displayctl,cutefish-screenshot}</code>, <code>/usr/libexec/cutefish-auth-helper</code>, <code>/usr/share/{applications,cutefish-compositor,licenses,locale}/*</code>. Two <code>%config(noreplace)</code> entries: <code>/etc/pam.d/cutefish-auth</code>, <code>/etc/pam.d/cutefish-auth-fingerprint</code>.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/cutefish-compositor.spec</code></strong></span></li>
+</ul>
+<p>Pinned commit <code>ee710a6b869997a06b7cb25917285fdf551bb187</code>. <code>BuildRequires</code> adds the compositor-specific set from <code>Estado.md</code> (<code>libseat-devel mesa-libgbm-devel libinput-devel libudev-devel pam-devel libxcb-devel xcb-util-devel</code>) on top of <code>cutefish-toolkit-devel</code>. <code>cutefish-auth-helper</code> installs at mode <code>0755</code> owned by <code>root:root</code> (confirmed in the spike — no setuid bit, no special <code>%attr</code> needed). Both <code>/etc/pam.d/*</code> files <code>%config(noreplace)</code>. Cross-check against <code>build/manifests/cutefish-compositor.install_manifest.txt</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh cutefish-compositor.spec</code></p>
+<p>Expected: exit 0.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span>**Step 3: Verify install in a fresh container with <code>cutefish-toolkit*</code> pre-staged**</span></li>
+</ul>
+<p>Run: <code>bash build/scripts/verify-rpm-install.sh build/repo-staging/x86_64/cutefish-toolkit<em>.rpm build/repo-staging/x86_64/cutefish-compositor</em>.rpm build/manifests/cutefish-compositor.install_manifest.txt</code></p>
+<p>Expected: <code>OK: N/N paths present</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/cutefish-compositor.spec
+git commit -m "package: cutefish-compositor RPM"
+</code></pre>
+<hr>
+<h2>Task 6: <code>cutefish-filemanager.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/cutefish-filemanager.spec</code></li>
+<li>Reference: <code>build/manifests/filemanager.install_manifest.txt</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: <code>cutefish-toolkit-devel</code> (Task 2), <code>cutefish-framework-devel</code> (Task 3, for the <code>CutefishFiles</code> cmake package it exports).</li>
+<li>Produces: <code>cutefish-filemanager</code> RPM providing <code>/usr/bin/cutefish-filemanager</code>, <code>/usr/libexec/{cutefish-filemanager-daemon,cutefish-mountd}</code>, <code>/usr/share/{applications,dbus-1,locale,polkit-1}/*</code>.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/cutefish-filemanager.spec</code></strong></span></li>
+</ul>
+<p>Note: upstream repo is named <code>filemanager</code>; package name is <code>cutefish-filemanager</code> for namespace consistency with every other component (this task's own call, not contested by the design doc). Pinned commit <code>3887a8548995affa96281631ead5eb9915e0c98b</code>. <code>BuildRequires</code> adds <code>fuse3-devel libssh-devel libsmbclient-devel libmtp-devel libzip-devel libarchive-devel lzfse-devel xz-devel</code> on top of <code>cutefish-toolkit-devel</code> and <code>cutefish-framework-devel</code>. Cross-check against <code>build/manifests/filemanager.install_manifest.txt</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh cutefish-filemanager.spec</code></p>
+<p>Expected: exit 0.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span>**Step 3: Verify install in a fresh container with <code>cutefish-toolkit<em></code> and <code>cutefish-framework</em></code> pre-staged**</span></li>
+</ul>
+<p>Run: <code>bash build/scripts/verify-rpm-install.sh build/repo-staging/x86_64/cutefish-toolkit<em>.rpm build/repo-staging/x86_64/cutefish-framework</em>.rpm build/repo-staging/x86_64/cutefish-filemanager*.rpm build/manifests/filemanager.install_manifest.txt</code></p>
+<p>Expected: <code>OK: N/N paths present</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/cutefish-filemanager.spec
+git commit -m "package: cutefish-filemanager RPM"
+</code></pre>
+<hr>
+<h2>Task 7: <code>cutefish-settings.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/cutefish-settings.spec</code></li>
+<li>Reference: <code>build/manifests/settings.install_manifest.txt</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: <code>cutefish-toolkit-devel</code> (Task 2), <code>cutefish-framework</code> (Task 3).</li>
+<li>Produces: <code>cutefish-settings</code> RPM providing <code>/usr/bin/cutefish-settings</code>, <code>/usr/share/{applications,cutefish-settings,locale,polkit-1}/*</code>.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/cutefish-settings.spec</code></strong></span></li>
+</ul>
+<p>Pinned commit <code>ea2b36b596c75c3b9eebbdab1d6f2a166b8d5dbb</code>. <code>BuildRequires</code> adds <code>libXcursor-devel libXfixes-devel</code> on top of <code>cutefish-toolkit-devel</code> and <code>cutefish-framework-devel</code> — <strong>this is the dependency the pre-plan spike initially missed</strong> (its first verification attempt silently reported success because of a <code>| tail</code> piping mistake; the real configure failed on the <code>xcursor</code> pkgconfig module until <code>libXcursor-devel</code> was installed — see <code>Estado.md</code>). Cross-check against <code>build/manifests/settings.install_manifest.txt</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh cutefish-settings.spec</code></p>
+<p>Expected: exit 0.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span>**Step 3: Verify install in a fresh container with <code>cutefish-toolkit<em></code> and <code>cutefish-framework</em></code> pre-staged**</span></li>
+</ul>
+<p>Run: <code>bash build/scripts/verify-rpm-install.sh build/repo-staging/x86_64/cutefish-toolkit<em>.rpm build/repo-staging/x86_64/cutefish-framework</em>.rpm build/repo-staging/x86_64/cutefish-settings*.rpm build/manifests/settings.install_manifest.txt</code></p>
+<p>Expected: <code>OK: N/N paths present</code>. This step's success is the actual proof the earlier spike's false-positive mistake didn't recur — it uses a fresh container and an explicit exit-code-checked harness, not a <code>| tail</code> pipeline.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/cutefish-settings.spec
+git commit -m "package: cutefish-settings RPM"
+</code></pre>
+<hr>
+<h2>Task 8: <code>xdg-desktop-portal-cutefish.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/xdg-desktop-portal-cutefish.spec</code></li>
+<li>Reference: <code>build/manifests/xdg-desktop-portal-cutefish.install_manifest.txt</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: <code>cutefish-toolkit-devel</code> (Task 2).</li>
+<li>Produces: <code>xdg-desktop-portal-cutefish</code> RPM providing <code>/usr/libexec/xdg-desktop-portal-cutefish</code>, <code>/usr/lib/systemd/user/xdg-desktop-portal-cutefish.service</code>, <code>/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.cutefish.service</code>, <code>/usr/share/xdg-desktop-portal/{portals/cutefish.portal,cutefish-portals.conf}</code>.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/xdg-desktop-portal-cutefish.spec</code></strong></span></li>
+</ul>
+<p>Pinned commit <code>19765bcce46880e36a8cfb6b7bdcc6bd09076b59</code>. <code>BuildRequires</code> adds <code>libpipewire-0.3-devel</code>/<code>pipewire-devel</code>, <code>mesa-libgbm-devel</code>, <code>libdrm-devel</code> on top of <code>cutefish-toolkit-devel</code> (the compositor-capture dependencies — already confirmed available, see Task 5's list). <code>Requires: xdg-desktop-portal</code> (the base portal framework, from Rocky AppStream). Cross-check against <code>build/manifests/xdg-desktop-portal-cutefish.install_manifest.txt</code> (only 4 lines — the smallest spec in this plan).</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh xdg-desktop-portal-cutefish.spec</code></p>
+<p>Expected: exit 0.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span>**Step 3: Verify install in a fresh container with <code>cutefish-toolkit*</code> pre-staged**</span></li>
+</ul>
+<p>Run: <code>bash build/scripts/verify-rpm-install.sh build/repo-staging/x86_64/cutefish-toolkit<em>.rpm build/repo-staging/x86_64/xdg-desktop-portal-cutefish</em>.rpm build/manifests/xdg-desktop-portal-cutefish.install_manifest.txt</code></p>
+<p>Expected: <code>OK: N/N paths present</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/xdg-desktop-portal-cutefish.spec
+git commit -m "package: xdg-desktop-portal-cutefish RPM"
+</code></pre>
+<hr>
+<h2>Task 9: <code>cutefish-icons.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/cutefish-icons.spec</code></li>
+<li>Reference: <code>build/manifests/icons.filelist.txt</code> (809 paths under <code>/usr/share/icons/Cutefish/</code>, captured via <code>find</code> because the upstream <code>CMakeLists.txt</code> installs through <code>install(SCRIPT ...)</code> and leaves no <code>install_manifest.txt</code>)</li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: nothing (pure data package, <code>BuildArch: noarch</code>).</li>
+<li>Produces: <code>cutefish-icons</code> RPM providing the whole <code>%{_datadir}/icons/Cutefish/</code> tree (freedesktop-spec icon theme, <code>Name=Cutefish</code>, <code>Inherits=hicolor,breeze</code> — confirmed in the spike). <code>%post</code>/<code>%postun</code> run <code>gtk-update-icon-cache</code> (standard practice for any icon theme package, needed so icon lookups pick it up without a logout).</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/cutefish-icons.spec</code></strong></span></li>
+</ul>
+<p><code>BuildArch: noarch</code>. Pinned commit <code>79e92537a2c67d7023db9fd9395b36f09de18218</code>. <code>%build</code>: none (data-only; <code>cmake -DINSTALL_PREFIX=/usr</code> + the install script, no compiler needed — <code>BuildRequires: cmake</code> only). <code>%files</code>: a single recursive entry <code>%{_datadir}/icons/Cutefish/</code> (RPM packages the whole directory tree; do not enumerate the 809 individual paths). <code>%post</code>: <code>/usr/bin/gtk-update-icon-cache -f -t %{_datadir}/icons/Cutefish &amp;&gt;/dev/null || :</code>. <code>%postun</code>: same, guarded on <code>$1 == 0</code>. Spot-check (not full diff, since this package uses one glob) that <code>%{_datadir}/icons/Cutefish/index.theme</code> and a sample of 5 paths from <code>build/manifests/icons.filelist.txt</code> land correctly.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh cutefish-icons.spec</code></p>
+<p>Expected: exit 0; produces a <code>noarch</code> RPM.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Verify install in a fresh container</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/verify-rpm-install.sh build/repo-staging/noarch/cutefish-icons*.rpm build/manifests/icons.filelist.txt</code></p>
+<p>Expected: <code>OK: N/N paths present</code> (all 809 paths, since the harness checks every manifest line regardless of how the spec's <code>%files</code> expressed them).</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/cutefish-icons.spec
+git commit -m "package: cutefish-icons RPM (noarch)"
+</code></pre>
+<hr>
+<h2>Task 10: <code>cutefish-wallpapers.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/cutefish-wallpapers.spec</code></li>
+<li>Reference: <code>build/manifests/wallpapers.install_manifest.txt</code> (21 paths: <code>/usr/share/backgrounds/cutefishos/<em>.jpg</code>, <code>/usr/share/cutefish/avatars/</em>.jpg</code>)</li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: nothing (<code>BuildArch: noarch</code>).</li>
+<li>Produces: <code>cutefish-wallpapers</code> RPM providing <code>%{_datadir}/backgrounds/cutefishos/</code> and <code>%{_datadir}/cutefish/avatars/</code>.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/cutefish-wallpapers.spec</code></strong></span></li>
+</ul>
+<p><code>BuildArch: noarch</code>. Pinned commit <code>d0e37fb7e9a6498b0d5f31c51a7df3facbae15c9</code>. <code>%build</code>: none. <code>%files</code>: <code>%{_datadir}/backgrounds/cutefishos/</code> and <code>%{_datadir}/cutefish/avatars/</code> as two directory globs. Cross-check against the 21 lines in <code>build/manifests/wallpapers.install_manifest.txt</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh cutefish-wallpapers.spec</code></p>
+<p>Expected: exit 0.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Verify install in a fresh container</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/verify-rpm-install.sh build/repo-staging/noarch/cutefish-wallpapers*.rpm build/manifests/wallpapers.install_manifest.txt</code></p>
+<p>Expected: <code>OK: N/N paths present</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/cutefish-wallpapers.spec
+git commit -m "package: cutefish-wallpapers RPM (noarch)"
+</code></pre>
+<hr>
+<h2>Task 11: <code>mactahoe-gtk-theme.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/mactahoe-gtk-theme.spec</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: nothing (<code>BuildArch: noarch</code>).</li>
+<li>Produces: <code>mactahoe-gtk-theme</code> RPM providing <code>%{_datadir}/themes/MacTahoe*/</code> (system-wide, not the script's <code>~/.themes</code> default).</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/mactahoe-gtk-theme.spec</code></strong></span></li>
+</ul>
+<p><code>BuildArch: noarch</code>. Pinned commit <code>1e45e19f510edb8cde18fa84d6cd5319f60b086b</code>. <code>BuildRequires: sassc libxml2 optipng inkscape</code> (the README's "install from source" dependencies). <code>%build</code>: none. <code>%install</code>: run the upstream script against the buildroot: <code>./install.sh -d %{buildroot}%{_datadir}/themes -n MacTahoe -c default</code> — a single explicit color variant (<code>default</code>), not <code>-c all</code>, to keep the package small per the design doc's DVD-size anti-objetivo (this task's own call). <code>%files</code>: <code>%{_datadir}/themes/MacTahoe*/</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh mactahoe-gtk-theme.spec</code></p>
+<p>Expected: exit 0.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Verify install in a fresh container, including ownership/permissions</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/verify-rpm-install.sh build/repo-staging/noarch/mactahoe-gtk-theme*.rpm build/manifests/mactahoe-gtk-theme.expected.txt</code> (write this small expected-paths file — <code>%{_datadir}/themes/MacTahoe/...</code> top-level entries — as part of this step, since no spike manifest exists for this component yet).</p>
+<p>Then, inside the same verification container, additionally run: <code>rpm -qlv mactahoe-gtk-theme | awk '$3!="root" || $4!="root" {print; exit 1}'</code> and <code>rpm -qlv mactahoe-gtk-theme | grep -E '^.w.......' | grep -v '^d' &amp;&amp; exit 1 || true</code> (no non-directory file world-writable).</p>
+<p>Expected: both the path check and the ownership/permission checks pass — this is the task that specifically covers Review Focus item 3.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/mactahoe-gtk-theme.spec build/manifests/mactahoe-gtk-theme.expected.txt
+git commit -m "package: mactahoe-gtk-theme RPM (noarch, system-wide paths)"
+</code></pre>
+<hr>
+<h2>Task 12: <code>mactahoe-icon-theme.spec</code></h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/specs/mactahoe-icon-theme.spec</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: nothing (<code>BuildArch: noarch</code>).</li>
+<li>Produces: <code>mactahoe-icon-theme</code> RPM providing <code>%{_datadir}/icons/MacTahoe*/</code> (system-wide, not <code>~/.local/share/icons</code>). <code>%post</code>/<code>%postun</code> run <code>gtk-update-icon-cache</code> as in Task 9.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/specs/mactahoe-icon-theme.spec</code></strong></span></li>
+</ul>
+<p><code>BuildArch: noarch</code>. Pinned commit <code>839848b9a8a38a92a6936e30c4abe35cc6f2546d</code>. <code>%build</code>: none. <code>%install</code>: <code>./install.sh -d %{buildroot}%{_datadir}/icons -n MacTahoe -t default</code> (single color variant, same reasoning as Task 11). <code>%files</code>: <code>%{_datadir}/icons/MacTahoe*/</code>. <code>%post</code>/<code>%postun</code>: <code>gtk-update-icon-cache</code> as in Task 9.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Build it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/build-rpm.sh mactahoe-icon-theme.spec</code></p>
+<p>Expected: exit 0.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Verify install in a fresh container, including ownership/permissions</strong></span></li>
+</ul>
+<p>Same pattern as Task 11 Step 3: write <code>build/manifests/mactahoe-icon-theme.expected.txt</code>, run <code>verify-rpm-install.sh</code> against it, then the same <code>rpm -qlv</code> ownership/world-writable checks.</p>
+<p>Expected: all pass.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/specs/mactahoe-icon-theme.spec build/manifests/mactahoe-icon-theme.expected.txt
+git commit -m "package: mactahoe-icon-theme RPM (noarch, system-wide paths)"
+</code></pre>
+<hr>
+<h2>Task 13: Vendorizar los runtimes solo-EPEL</h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/scripts/vendor-epel-runtime.sh</code></li>
+<li>Create: <code>build/manifests/epel-vendor.expected.txt</code></li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: nothing (operates against the <code>cutefish-el-rpmbuild</code> image's enabled <code>epel</code> repo).</li>
+<li>Produces: every <em>runtime</em> RPM (no <code>-devel</code>) in the transitive closure of <code>ffmpeg-free</code>, <code>highway</code>, <code>abseil-cpp</code>, <code>libheif</code>, <code>libjxl</code>, <code>libseat</code>, <code>lzfse-libs</code> copied into <code>build/repo-staging/x86_64/</code> — these become part of the Cutefish-EL repo so the installed target system never needs <code>epel</code> enabled.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/scripts/vendor-epel-runtime.sh</code></strong></span></li>
+</ul>
+<p>Inside a <code>cutefish-el-rpmbuild</code>-based container: for each of the seven named packages, run <code>dnf repoquery --requires --resolve --qf '%{name}' &lt;pkg&gt; | sort -u</code> and union the results with the seven names themselves — this is the full transitive closure, not just the names already enumerated in <code>Estado.md</code> (Review Focus item 4). Then <code>dnf download --resolve &lt;every name in the closure&gt;</code> into <code>build/repo-staging/x86_64/</code> (and <code>noarch/</code> for any arch-independent ones). Write the final resolved package-name list to <code>build/manifests/epel-vendor.expected.txt</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Run it</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/vendor-epel-runtime.sh</code></p>
+<p>Expected: exit 0; <code>build/manifests/epel-vendor.expected.txt</code> lists more than the 7 seed names if any transitive dependency exists beyond Rocky's own base repos.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Verify the vendored set installs with EPEL disabled</strong></span></li>
+</ul>
+<p>Run (in a fresh container built from <code>rockylinux:10</code> with only <code>baseos</code>/<code>appstream</code>/<code>crb</code> enabled — <strong>no</strong> <code>epel-release</code>): <code>dnf install -y --nogpgcheck build/repo-staging/x86_64/&lt;each vendored rpm&gt;</code>.</p>
+<p>Expected: exit 0 with EPEL absent — this is the test that proves vendoring actually removed the live EPEL dependency, not just copied files that still secretly need it.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/scripts/vendor-epel-runtime.sh build/manifests/epel-vendor.expected.txt
+git commit -m "build: vendor EPEL-only runtime closure into the Cutefish-EL repo"
+</code></pre>
+<hr>
+<h2>Task 14: Crear y firmar el repo + prueba de extremo a extremo</h2>
+<p><strong>Files:</strong></p>
+<ul>
+<li>Create: <code>build/scripts/sign-repo.sh</code></li>
+<li>Create: <code>build/gpg/cutefish-el-release.asc</code> (exported <strong>public</strong> key only — the private key is generated by this step but must not be committed; the step says explicitly where it is kept instead)</li>
+<li>Create: <code>build/cutefish-el.repo</code> (a <code>dnf</code>-style <code>.repo</code> file pointing at the local repo path, for use by Plan 2/3 and by this task's own test)</li>
+</ul>
+<p><strong>Interfaces:</strong></p>
+<ul>
+<li>Consumes: every <code>.rpm</code> staged under <code>build/repo-staging/</code> by Tasks 2–13.</li>
+<li>Produces: a signed, <code>createrepo_c</code>-indexed repo at <code>build/repo-staging/</code> (now with <code>repodata/</code>), importable via <code>build/gpg/cutefish-el-release.asc</code> and usable via <code>build/cutefish-el.repo</code>. This is this plan's final deliverable — Plan 2 and Plan 3 both consume this repo directly.</li>
+</ul>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 1: Write <code>build/scripts/sign-repo.sh</code></strong></span></li>
+</ul>
+<p>Inside a <code>cutefish-el-rpmbuild</code>-based container (has <code>gnupg2</code>): generate a GPG key for <code>Cutefish-EL Release &lt;noreply@localhost&gt;</code> if <code>build/gpg/private</code> doesn't already hold one (store the private key under <code>build/gpg/private/</code> — <strong>not</strong> committed, add that path to <code>.gitignore</code> in this same step), export the public key to <code>build/gpg/cutefish-el-release.asc</code>, run <code>rpm --addsign build/repo-staging/{x86_64,noarch}/*.rpm</code> with that key, then <code>createrepo_c build/repo-staging/</code>, then <code>gpg --detach-sign --armor build/repo-staging/repodata/repomd.xml</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 2: Write <code>build/cutefish-el.repo</code></strong></span></li>
+</ul>
+<pre><code>
+[cutefish-el]
+name=Cutefish-EL
+baseurl=file:///work/repo-staging
+enabled=1
+gpgcheck=1
+gpgkey=file:///work/gpg/cutefish-el-release.asc
+</code></pre>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 3: Run the signing script</strong></span></li>
+</ul>
+<p>Run: <code>bash build/scripts/sign-repo.sh</code></p>
+<p>Expected: exit 0; <code>build/repo-staging/repodata/repomd.xml.asc</code> exists; <code>rpm -K build/repo-staging/x86_64/cutefish-toolkit*.rpm</code> reports <code>(sha256) (RSA) ... pgp md5 OK</code> (signed), not <code>(none)</code>.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 4: End-to-end clean-room install test (this plan's real gate)</strong></span></li>
+</ul>
+<p>In a <strong>fresh</strong> container from plain <code>rockylinux:10</code> (not the <code>cutefish-el-rpmbuild</code> build image — a true clean target-like room) with only <code>baseos</code>/<code>appstream</code>/<code>crb</code> enabled, <strong>no</strong> <code>epel-release</code>: import the public key (<code>rpm --import build/gpg/cutefish-el-release.asc</code>), drop in <code>build/cutefish-el.repo</code>, then run <code>dnf install -y cutefish-toolkit cutefish-framework cutefish-core cutefish-compositor cutefish-filemanager cutefish-settings xdg-desktop-portal-cutefish cutefish-icons cutefish-wallpapers mactahoe-gtk-theme mactahoe-icon-theme</code> <strong>without</strong> <code>--nogpgcheck</code>.</p>
+<p>Expected: <code>dnf</code> resolves and installs all eleven packages and their vendored EPEL-closure dependencies successfully, with signature verification passing (no <code>gpgcheck</code> warnings), and no <code>epel</code> repo configured anywhere in the container. This is the test Review Focus item 5 names, and the condition under which this plan is actually done.</p>
+<ul>
+<li class="task"><span class="checkbox">&#9744;</span><span><strong>Step 5: Commit</strong></span></li>
+</ul>
+<pre><code>
+git add build/scripts/sign-repo.sh build/cutefish-el.repo build/gpg/cutefish-el-release.asc .gitignore
+git commit -m "build: sign and index the Cutefish-EL repo; end-to-end clean-room install verified"
+</code></pre>
+</body>
+</html>

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Diseño: Plan 2 — Tema por defecto, sesión SDDM, impresión, i18n y apps adicionales</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1c1c1e; --muted: #6e6e73; --accent: #0a84ff;
+    --code-bg: #f2f2f7; --border: #e5e5ea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1e; --fg: #f2f2f7; --muted: #a1a1a6; --accent: #409cff;
+      --code-bg: #2c2c2e; --border: #3a3a3c; }
+  }
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    max-width: 860px; margin: 0 auto; padding: 24px 16px 64px;
+    line-height: 1.55;
+  }
+  h1 { font-size: 1.8rem; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+  h2 { font-size: 1.35rem; margin-top: 2.2em; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  h3 { font-size: 1.08rem; margin-top: 1.6em; color: var(--accent); }
+  code { background: var(--code-bg); padding: 0.15em 0.4em; border-radius: 6px; font-size: 0.92em; }
+  pre { background: var(--code-bg); padding: 12px 16px; border-radius: 10px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  ul, ol { padding-left: 1.4em; }
+  li { margin: 0.3em 0; }
+  li.task { list-style: none; margin-left: -1.4em; display: flex; gap: 0.5em; align-items: flex-start; }
+  li.task .checkbox { flex-shrink: 0; opacity: 0.6; }
+  li.task span.done { color: var(--muted); text-decoration: line-through; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+  a { color: var(--accent); }
+  p { margin: 0.6em 0; }
+</style>
+</head>
+<body>
+<h1>Diseño: Plan 2 — Tema por defecto, sesión SDDM, impresión, i18n y apps adicionales</h1>
+<p>Segundo de los 3 planes del proyecto Cutefish-EL (ver <code>Diseno-Cutefish-EL.md</code>). Depende del repo propio ya construido y firmado en el Plan 1 (<code>build/cutefish-el.repo</code>, 11 paquetes + 71 runtimes de EPEL vendorizados). Antes de este plan: instalar los 11 paquetes deja un sistema con los binarios presentes pero <strong>sin sesión gráfica arrancable</strong> (sin display manager, sin tema aplicado, sin fuente del sistema resuelta).</p>
+<h2>Intención</h2>
+<p>Que una instalación limpia de Cutefish-EL arranque directo a una sesión de escritorio con el aspecto Tahoe aplicado por defecto (iconos, GTK, paleta nativa), con impresión funcional desde el primer arranque, y con español/inglés completos tanto en el instalador como en el escritorio.</p>
+<h2>Hallazgos de esta investigación (ya resueltos, no se repiten)</h2>
+<ul>
+<li><strong>Cutefish guarda su apariencia en <code>~/.config/cutefish/services.conf</code></strong> (clase <code>cutefish::base::Settings</code>, formato INI, grupo <code>[Appearance]</code>), construido vía <code>cutefishConfig("services")</code> → <code>$HOME/.config/cutefish/services.conf</code>. Es <strong>por usuario</strong>, sin capa de sistema ni cascada por <code>/etc/xdg</code>. Claves reales confirmadas en el código (<code>thememanager.cpp</code>): <code>Appearance/IconTheme</code> (default <code>"Cutefish"</code>), <code>Appearance/CursorTheme</code>, <code>Appearance/AccentColor</code> (entero), <code>Appearance/ContinuousCorners</code>, <code>Appearance/ReduceTransparency</code>, <code>Appearance/ColoredWindowControls</code>, <code>SystemFontName</code> (default <code>"Inter"</code>), <code>SystemFixedFontName</code> (default <code>"Noto Mono"</code>), <code>Appearance/FontAntialias</code>, <code>Appearance/FontHintStyle</code>.</li>
+<li><strong>Mecanismo correcto para valores por defecto en un sistema nuevo</strong>: <code>/etc/skel/.config/cutefish/services.conf</code>, el mecanismo estándar de Linux — <code>useradd</code>/el primer usuario creado por el instalador copia <code>/etc/skel</code> a su <code>$HOME</code>. No existe otra vía de "override de sistema" en esta clase <code>Settings</code>.</li>
+<li><strong>SDDM solo está en EPEL</strong> en Rocky 10.3 (<code>sddm-0.21.0-9.el10_1</code>, repo <code>epel</code>; no está en AppStream/BaseOS/CRB). Debe sumarse al cierre de vendorización de EPEL ya construido en el Plan 1 (Tarea 13), no puede asumirse presente en AppStream como se redactó informalmente en el Plan 1.</li>
+<li><strong>La fuente "Inter" (default de <code>SystemFontName</code>) no existe en ningún repo de Rocky 10.3/EPEL/CRB.</strong> <code>google-noto-sans-fonts</code> sí existe en AppStream.</li>
+<li><strong>No hay panel de impresoras en <code>cutefish-settings</code></strong> (revisado el código fuente real: no existe <code>src/pages/printer*</code> ni equivalente). La configuración de impresoras queda a cargo del panel web propio de CUPS (<code>http://localhost:631</code>), ya incluido con el paquete <code>cups</code> — no hace falta ningún paquete de GUI adicional para esto.</li>
+<li><code>cups</code>, <code>cups-filters</code>, <code>ghostscript</code>, <code>hplip</code> están todos en AppStream (no EPEL) — no se suman al cierre de vendorización.</li>
+<li><strong>Confirmado con el paquete real (<code>dnf install sddm</code> dentro del contenedor de build): SDDM en EPEL para EL10 sí soporta Wayland de verdad</strong> — instala <code>/etc/sddm/wayland-session</code>, <code>/usr/bin/sddm-greeter-qt6</code> (Qt6, coherente con el resto de Cutefish), <code>/usr/libexec/sddm-helper-start-wayland</code>. El enfoque de "vendorización incremental" (copiar el RPM ya construido, no recompilar desde fuente) queda confirmado como viable.</li>
+<li><strong>El RPM de <code>sddm</code> no trae ningún preset de systemd</strong> (<code>/usr/lib/systemd/system-preset/</code> vacío de referencias a sddm) — no se auto-habilita ni cambia el <code>default.target</code> por sí solo. Esto significa que <strong>el Plan 2 debe hacerse responsable explícitamente</strong> de <code>systemctl enable sddm.service</code> y <code>systemctl set-default graphical.target</code>, no se puede asumir que pasa solo al instalar el paquete.</li>
+<li><strong>Confirmado en el código real: <code>ThemeManager::updateGtk3Config()</code> corre sin condición al final del constructor</strong> (<code>thememanager.cpp</code>, comentario propio: "GTK on Wayland takes these from gsettings, not settings.ini; sync them at login"). Se ejecuta en cada arranque de <code>cutefish-services</code>, es decir, en cada inicio de sesión — no hace falta ningún script de "primer login": basta con que <code>/etc/skel/.config/cutefish/services.conf</code> tenga los valores correctos para que la primera sesión de cualquier usuario nuevo sincronice GTK sola.</li>
+<li><strong>Confirmado en el manifiesto real de la Tarea 12: <code>/usr/share/icons/MacTahoe-light/index.theme</code> existe de verdad</strong> como directorio propio con su propio <code>index.theme</code> (no es un nombre inventado por analogía) — <code>IconTheme=MacTahoe-light</code> es un valor válido y resoluble.</li>
+<li><strong>Sin navegador en el conjunto de paquetes (decisión, no pendiente)</strong>: la instalación mínima explícitamente pedida no incluye ningún navegador, así que el panel web de CUPS (<code>localhost:631</code>) no es alcanzable por un usuario típico recién instalado. Mi llamada: esto es aceptable y coherente con la prioridad de huella mínima que ya se pidió — la configuración de impresoras sigue disponible por CLI (<code>lpadmin</code>, <code>lpoptions</code>, y las propias herramientas de HPLIP como <code>hp-setup</code>/<code>hp-probe</code>, que no dependen de un navegador). Si más adelante se decide instalar un navegador (uso normal de escritorio), el panel web queda disponible automáticamente sin ningún cambio de este lado.</li>
+</ul>
+<h2>Ampliación de alcance (decidida tras aprobar el diseño inicial): navegador y lanzador Artcraft</h2>
+<p>El usuario pidió evaluar agregar navegadores y el lanzador Artcraft (<code>storytold/craft-launcher</code>) al paquete final. Investigación real:</p>
+<ul>
+<li><strong>Firefox</strong>: ya está en AppStream de Rocky 10.3 (<code>firefox-153.7.0-1.el10_3</code>). Costo real: cero — es solo una línea más en la lista de paquetes que se instala (tarea del Plan 3/kickstart, no requiere trabajo de empaquetado aquí).</li>
+<li><strong>Chrome, Brave, Edge</strong>: descartados. Cada uno exige agregar un repositorio de terceros propio (Google/Brave/Microsoft) con su propia clave de confianza, son binarios que esos proveedores no permiten redistribuir dentro de nuestro propio repo firmado, y requieren red en el momento de instalar/actualizar — rompe el objetivo de ISO 100% offline ya decidido. Decisión del usuario: solo Firefox.</li>
+<li><strong>Artcraft/craft-launcher</strong>: investigado y verificado con el release real <code>v0.20.1</code> (commit <code>bbc4d524f32c7d126308950b1309403044a40ffa</code>, publicado 2026-11-25):</li>
+<li>Asset real: <code>artcraft-launcher-0.20.1-linux-x86_64.rpm</code>, <code>https://github.com/storytold/craft-launcher/releases/download/v0.20.1/artcraft-launcher-0.20.1-linux-x86_64.rpm</code>, SHA-256 <code>ac2755d7751c425675dc30f570312e2173021469bfab89ab71673eb591bfdea2</code> (verificado localmente, coincide con el que reporta la API de GitHub). Trae también su propia firma detached <code>artcraft-launcher-0.20.1-linux-x86_64.rpm.asc</code> (EdDSA, no GPG tradicional).</li>
+<li>Licencia: MIT OR Apache-2.0 — redistribuible sin problema (solo el nombre/logo "ArtCraft" son marca registrada, sin modificar, lo cual no afecta empaquetarlo tal cual).</li>
+<li><strong>Confirmado con el paquete real, no solo con el README</strong>: <code>rpm -qp --requires</code> exige <code>glibc &gt;= 2.35</code> (Rocky 10.3 trae <code>glibc-2.39-147.el10_3</code>, de sobra) y las librerías <code>libxkbcommon(.x11)</code>, <code>libwayland-client</code>, <code>libX11(-xcb)</code>, <code>libxcb</code>, <code>libXcursor</code>, <code>libXi</code>, y <code>libvulkan.so.1</code> o <code>libEGL.so.1</code> — todas resolubles desde AppStream/CRB, <strong>sin necesitar EPEL nuevo</strong>.</li>
+<li><strong>Confirmado con una instalación real dentro del contenedor del build</strong>: <code>dnf install .../artcraft-launcher-0.20.1-linux-x86_64.rpm</code> completa sin errores en Rocky 10.3.</li>
+<li>Es un binario pre-compilado de terceros, no algo que compilemos desde fuente — el patrón correcto es el mismo que la vendorización de EPEL de la Tarea 13 del Plan 1: descargar el release fijado, verificar su checksum, re-firmarlo con nuestra propia clave (<code>rpm --resign</code>), y sumarlo al repo propio — no un <code>.spec</code> que compile nada.</li>
+<li>El lanzador en sí no descarga ni instala ninguna app de la suite durante su propia instalación — las apps Craft individuales se descargan por internet solo cuando el usuario decide instalar alguna, igual que cualquier gestor de paquetes. No rompe el objetivo de ISO instalable offline.</li>
+</ul>
+<h2>Objetivos</h2>
+<ul>
+<li>Sesión SDDM funcional lanzando <code>cutefish-wayland.desktop</code> (el <code>.desktop</code> de sesión que <code>cutefish-core</code> ya instala), con <code>sddm.service</code> habilitado y <code>graphical.target</code> como objetivo por defecto del sistema — ninguno de los dos pasa solo, hay que hacerlo explícito (típicamente en el kickstart del Plan 3, o como <code>%post</code> empaquetado aquí si se prefiere que viva en este plan).</li>
+<li><code>/etc/skel/.config/cutefish/services.conf</code> con <code>IconTheme=MacTahoe-light</code> (coherente con la decisión ya tomada en el Plan 1 de usar la variante GTK <strong>light</strong>) y el resto de valores Tahoe-apropiados.</li>
+<li>GTK ya queda resuelto automáticamente: <code>ThemeManager::updateGtk3Config()</code> es nativo de Cutefish, no hay que tocarlo — solo que el valor de <code>IconTheme</code>/accent que fijemos por defecto dispare esa sincronización como ya hace para cualquier usuario.</li>
+<li>Paquetes de impresión: <code>cups cups-filters ghostscript hplip</code> (ya en AppStream, ningún vendorizado nuevo necesario).</li>
+<li><code>sddm</code> sumado al cierre EPEL vendorizado (repetir el BFS de la Tarea 13 con <code>sddm</code> como semilla adicional, o una vendorización incremental).</li>
+<li>Resolver el hueco de la fuente <code>Inter</code> sin agregar un paquete de fuente nuevo.</li>
+<li>Verificar (no inventar) que la traducción es/en del escritorio ya está completa (el Plan 1 ya confirmó que los <code>.mo</code> de <code>es</code> se instalan solos vía los specs existentes).</li>
+<li>Empaquetar <code>artcraft-launcher</code> (vendorización del release <code>v0.20.1</code> ya verificado, re-firmado con nuestra clave, sumado al repo propio).</li>
+<li>Dejar anotado que <code>firefox</code> se agrega a la lista final de paquetes (sin trabajo de empaquetado — ya está en AppStream).</li>
+</ul>
+<h2>No-objetivos</h2>
+<ul>
+<li><code>cutefish-dm</code> (el display manager propio de Cutefish): sigue diferido, SDDM es la elección para este plan, ya decidida en el Plan 1.</li>
+<li>Panel de impresoras con GUI: no existe en Cutefish y no se va a construir uno — CUPS web admin es suficiente para el alcance de este proyecto.</li>
+<li>Branding de instalador/Anaconda: eso es parte del Plan 3 (remaster de ISO), no de este.</li>
+</ul>
+<h2>Mis llamadas (decisiones técnicas, corregibles)</h2>
+<ul>
+<li><strong>Fuente del sistema: cambiar <code>SystemFontName</code> de <code>Inter</code> a <code>Noto Sans</code></strong> en el <code>services.conf</code> por defecto, en vez de empaquetar la fuente Inter nosotros mismos. Razón: evita una tarea de empaquetado de fuente nueva por un beneficio estético marginal; Noto Sans ya está en AppStream, es legible y de amplia cobertura Unicode (importante para que es/en y cualquier otro idioma que un usuario active se vean bien). Si más adelante se decide que el look Tahoe exige Inter específicamente, es un cambio de una sola línea en <code>services.conf</code> + un spec nuevo, no un rediseño.</li>
+<li><strong>Nombre literal del tema de iconos por defecto: <code>MacTahoe-light</code></strong> (no <code>MacTahoe</code> base), coherente con la variante GTK light ya elegida en el Plan 1 para mantener coherencia visual.</li>
+<li><strong><code>AccentColor</code> y el resto de la paleta nativa (<code>ColorId</code>) de Cutefish</strong>: pendiente de fijar un valor concreto — requiere leer el enum real de acentos de Cutefish (<code>theme.h</code>/<code>ColorId</code>) durante la fase de plan, no adivinarlo aquí. Se deja explícitamente para el builder.</li>
+<li><strong>Vendorización incremental de <code>sddm</code></strong>: en vez de re-ejecutar la Tarea 13 completa desde cero, se construye un paso incremental que reutiliza <code>vendor-epel-runtime.sh</code> con <code>sddm</code> agregado a la lista de semillas, re-firmando y re-indexando el repo existente (no se reconstruyen los 11 paquetes ya hechos).</li>
+</ul>
+<h2>Qué queda al que construya</h2>
+<ul>
+<li>El valor exacto de <code>AccentColor</code> (y cualquier otro <code>ColorId</code> nativo) que mejor imite la paleta Tahoe — leer el código fuente real antes de fijarlo.</li>
+<li>Si <code>SDDM</code> necesita algún tema/plugin QML propio para no mostrarse con el aspecto por defecto de SDDM (fuera del alcance mínimo: un login funcional basta para este plan; un greeter con la estética Tahoe es una mejora futura, no bloqueante).</li>
+<li>Enumeración exacta de qué otros paquetes PipeWire/Mesa/etc. ya resueltos en el Plan 1 cubren lo que SDDM necesita en tiempo de ejecución (Xorg no es necesario, SDDM puede arrancar sesiones Wayland directamente vía systemd).</li>
+<li>Si el <code>systemctl enable sddm.service</code> + <code>systemctl set-default graphical.target</code> se empaqueta como <code>%post</code> de un paquete de este plan (p. ej. un pequeño <code>cutefish-el-defaults</code>) o se deja explícitamente para el kickstart del Plan 3 — ambas son válidas, es una decisión de encaje entre planes, no de producto.</li>
+</ul>
+</body>
+</html>
