@@ -19,7 +19,13 @@
 # Esto es solo cache de BuildRequires: build-rpm.sh resuelve ademas los
 # BuildRequires reales de cada .spec antes de invocar rpmbuild, por si un spec
 # concreto necesita algo que esta lista no anticipo.
-FROM docker.io/library/rockylinux:10
+#
+# La imagen base esta fijada a la etiqueta exacta rockylinux:10.3 (en vez de
+# la etiqueta flotante "10", que puede re-apuntar silenciosamente a un punto
+# de Rocky 10.x distinto cada vez que se reconstruye) porque 10.3 es la
+# version de destino real de este proyecto, y porque un pipeline no
+# reproducible contradice el objetivo del propio plan de empaquetado.
+FROM docker.io/library/rockylinux:10.3
 
 RUN dnf -y install dnf-plugins-core \
     && dnf config-manager --set-enabled crb \
