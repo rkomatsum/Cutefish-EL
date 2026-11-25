@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# sign-repo.sh
+#
+# Task 14 (final task of the Cutefish-EL RPM packaging plan): turns the
+# staged, built-but-unsigned RPMs under build/repo-staging/{x86_64,noarch}/
+# into a real signed, indexed dnf repository.
+#
+# Everything runs inside a container from cutefish-el-rpmbuild:latest (has
+# gnupg2; rpm-sign is installed on the fly below since the build image
+# never needed it before now), with build/ bind-mounted at /work, the same
+# convention build-rpm.sh and vendor-epel-runtime.sh use.
+#
+# Steps:
+#   1. Generate a GPG key for "Cutefish-EL Release <noreply@localhost>"
+#      under build/gpg/private/ (used as GNUPGHOME) if one doesn't already
+#      exist there. build/gpg/private/ is git-ignored -- the private key
+#      must NEVER be committed. This step is idempotent: re-running it
+#      reuses the existing key instead of generating a new one.
+#   2. Export the public key to build/gpg/cutefish-el-release.asc (this
+#      IS committed -- Plan 2/3 and any clean-room installer need it to
+#      `rpm --import` before `dnf install` with gpgcheck=1).
+#   3. `rpm --resign` every RPM under build/repo-staging/{x86_64,noarch}/.
+#      --resign (delete any existing signature, then add ours) rather than
+#      --addsign is required here: the 71 vendored EPEL-only runtime RPMs
+#      (Task 13) already carry Fedora/EPEL's own package signature, and
+#      plain `rpm --addsign` refuses to stack a second signature on top of
+#      an existing one ("already contains a legacy signature"). Since the
+#      clean-room install test only ever imports THIS project's public
+#      key, every RPM -- including the vendored ones -- must end up
+#      signed with it, replacing whatever signature it shipped with.
+#      SRPMS/ is intentionally left untouched -- the task scope is the
+#      binary RPMs dnf actually installs.
+#   4. `createrepo_c build/repo-staging/` to produce repodata/.
+#   5. Detached-sign repodata/repomd.xml with `gpg --detach-sign --armor`,
+#      producing repodata/repomd.xml.asc, which is what lets
+#      `gpgcheck=1`-enabled dnf trust the repo metadata itself (not just
+#      the individual package signatures).
+#
+# Usage: build/scripts/sign-repo.sh
+# Run from anywhere; paths are resolved relative to this script's location.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUILD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+GPG_DIR="${BUILD_DIR}/gpg"
+GPG_PRIVATE_DIR="${GPG_DIR}/private"
+REPO_STAGING="${BUILD_DIR}/repo-staging"
+
+mkdir -p "${GPG_PRIVATE_DIR}"
+chmod 700 "${GPG_PRIVATE_DIR}"
+
+IMAGE="cutefish-el-rpmbuild:latest"
+KEY_NAME="Cutefish-EL Release"
+KEY_UID="Cutefish-EL Release <noreply@localhost>"
+
+echo "==> Signing and indexing the Cutefish-EL repo at ${REPO_STAGING}"
+
+podman run --rm \
+    -v "${BUILD_DIR}:/work:Z" \
+    -e GNUPGHOME=/work/gpg/private \
+    -e KEY_NAME="${KEY_NAME}" \
+    -e KEY_UID="${KEY_UID}" \
+    "${IMAGE}" \
+    bash -euc '
+        set -euo pipefail
+
+        echo "==> Ensuring rpm-sign is installed (provides /usr/bin/rpmsign used by rpm --addsign)" >&2
+        if ! command -v rpmsign >/dev/null 2>&1; then
+            dnf -y install rpm-sign
+        fi
+
+        echo "==> Checking for an existing release key under GNUPGHOME=${GNUPGHOME}" >&2
+        if gpg --batch --list-secret-keys "${KEY_UID}" >/dev/null 2>&1; then
+            echo "    Found existing key for ${KEY_UID}; reusing it." >&2
+        else
+            echo "    No existing key found; generating a new RSA-4096 key." >&2
+            cat > /tmp/gpg-gen.batch <<EOF
+%no-protection
+Key-Type: RSA
+Key-Length: 4096
+Name-Real: ${KEY_NAME}
+Name-Email: noreply@localhost
+Expire-Date: 0
+%commit
+EOF
+            gpg --batch --gen-key /tmp/gpg-gen.batch
+            rm -f /tmp/gpg-gen.batch
+        fi
+
+        echo "==> Exporting public key to /work/gpg/cutefish-el-release.asc" >&2
+        gpg --batch --export --armor "${KEY_UID}" > /work/gpg/cutefish-el-release.asc
+
+        echo "==> Importing the public key into rpm'"'"'s own keyring (so rpm -K / dnf can verify signatures)" >&2
+        rpm --import /work/gpg/cutefish-el-release.asc
+
+        echo "==> Configuring ~/.rpmmacros for signing" >&2
+        cat > ~/.rpmmacros <<EOF
+%_gpg_name ${KEY_NAME}
+%_gpg_path /work/gpg/private
+%_signature gpg
+EOF
+
+        echo "==> Signing every RPM under /work/repo-staging/{x86_64,noarch}/" >&2
+        shopt -s nullglob
+        rpms=(/work/repo-staging/x86_64/*.rpm /work/repo-staging/noarch/*.rpm)
+        if [[ ${#rpms[@]} -eq 0 ]]; then
+            echo "FATAL: no RPMs found under /work/repo-staging/{x86_64,noarch}/" >&2
+            exit 1
+        fi
+        echo "    ${#rpms[@]} RPM(s) to sign" >&2
+        rpm --resign "${rpms[@]}"
+
+        echo "==> Verifying every signed RPM reports a real signature (not NOKEY/none)" >&2
+        unsigned=()
+        for f in "${rpms[@]}"; do
+            out="$(rpm -K "${f}")"
+            if ! grep -q "signatures OK\|pgp.*OK" <<<"${out}"; then
+                echo "    BAD: ${f}: ${out}" >&2
+                unsigned+=( "${f}" )
+            fi
+        done
+        if [[ ${#unsigned[@]} -gt 0 ]]; then
+            echo "FATAL: ${#unsigned[@]} RPM(s) failed signature verification after signing" >&2
+            exit 1
+        fi
+        echo "    OK: all ${#rpms[@]} RPM(s) carry a verifiable signature" >&2
+
+        echo "==> Running createrepo_c on /work/repo-staging" >&2
+        createrepo_c /work/repo-staging
+
+        echo "==> Detached-signing repodata/repomd.xml" >&2
+        rm -f /work/repo-staging/repodata/repomd.xml.asc
+        gpg --batch --detach-sign --armor /work/repo-staging/repodata/repomd.xml
+
+        if [[ ! -f /work/repo-staging/repodata/repomd.xml.asc ]]; then
+            echo "FATAL: repodata/repomd.xml.asc was not produced" >&2
+            exit 1
+        fi
+        echo "    OK: repodata/repomd.xml.asc present" >&2
+    '
+
+echo "==> Done. Public key: ${GPG_DIR}/cutefish-el-release.asc"
+echo "==> Private key kept under: ${GPG_PRIVATE_DIR} (git-ignored, never committed)"

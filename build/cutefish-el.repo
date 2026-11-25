@@ -1,0 +1,6 @@
+[cutefish-el]
+name=Cutefish-EL
+baseurl=file:///work/repo-staging
+enabled=1
+gpgcheck=1
+gpgkey=file:///work/gpg/cutefish-el-release.asc
