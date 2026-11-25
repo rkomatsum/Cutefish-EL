@@ -24,9 +24,12 @@
 #      dependency ("the sddm this package wants to see enabled already
 #      exists in the repo by the time this is built"), and it has no
 #      BuildRequires of its own, so there is no correctness reason to put
-#      it anywhere else. It does need cutefish-core, mactahoe-icon-theme
-#      and the MacTahoe specs already built on disk for build-rpm.sh's
-#      scratch-repo indexing to see them, which step 1/2 already covers.
+#      it anywhere else. (Correction, final-review re-review: this spec
+#      has no BuildRequires at all, and build-rpm.sh's scratch-repo
+#      indexing only scans repo-staging/x86_64/ anyway, so a noarch
+#      package like mactahoe-icon-theme would never be seen there even
+#      if it mattered -- the stage order above is harmless, it just isn't
+#      load-bearing the way the original comment claimed.)
 #   5. vendor-artcraft-launcher.sh -- vendors the pinned artcraft-launcher
 #      binary RPM release (Plan 2), alongside vendor-epel-runtime.sh since
 #      both are vendoring steps with no dependency on each other or on any
