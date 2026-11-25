@@ -82,20 +82,20 @@ BuildRequires:  libdrm-devel
 #
 # NOTE for whoever reviews this: these two tags are placed here, BEFORE
 # %%description, deliberately. Placing "Requires:" lines AFTER %%description
-# (as done in cutefish-compositor.spec/Task 5, and apparently also
-# cutefish-filemanager.spec/Task 6 and cutefish-settings.spec/Task 7) does
-# NOT work — rpmbuild treats everything after %%description as literal
+# does NOT work — rpmbuild treats everything after %%description as literal
 # description text until the next recognized section, so those Requires:
 # lines get swallowed into the rendered Description field instead of being
-# parsed as real header tags. Confirmed concretely: `rpm -qp --info` on the
-# already-built cutefish-compositor-0.1-1.el10.x86_64.rpm prints
-# "Requires:       cutefish-toolkit(x86-64)" as literal text inside its
-# Description, while `rpm -qp --requires` on that same RPM shows no
+# parsed as real header tags. Confirmed concretely at the time: `rpm -qp
+# --info` on the then-built cutefish-compositor-0.1-1.el10.x86_64.rpm
+# printed "Requires:       cutefish-toolkit(x86-64)" as literal text inside
+# its Description, while `rpm -qp --requires` on that same RPM showed no
 # cutefish-toolkit/cutefish-framework dependency at all (only the
-# auto-generated soname Requires happen to still cover it in that
-# particular case). Flagged in the Task 8 report for the plan owner to
-# decide whether to patch the earlier specs; not fixed here since those
-# are out of this task's scope.
+# auto-generated soname Requires happened to still cover it in that
+# particular case). This was flagged in the Task 8 report for the plan
+# owner, and remediation commit 6b2634b ("package: fix Requires: placed
+# after %%description in 5 specs") subsequently fixed all 5 affected specs
+# (cutefish-compositor, cutefish-filemanager, cutefish-settings, and two
+# others) to place their Requires: tags before %%description as well.
 Requires:       cutefish-toolkit%{?_isa}
 Requires:       xdg-desktop-portal
 

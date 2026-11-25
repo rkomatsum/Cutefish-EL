@@ -84,5 +84,13 @@ while IFS= read -r line || [[ -n "${line}" ]]; do
     checked=$((checked + 1))
 done < "${MANIFEST_PATH}"
 
+# An empty (or all-blank) manifest would otherwise fall through to "OK: 0/0
+# paths present" and exit 0 -- a silent, vacuous pass that proves nothing
+# was actually verified. Treat it as a hard failure instead.
+if [[ "${total}" -eq 0 ]]; then
+    echo "FATAL: manifest ${MANIFEST_PATH} has zero non-empty lines -- nothing was verified. An empty manifest is almost certainly a mistake (e.g. the wrong file, or one that was never populated); fix the manifest rather than let this report a vacuous OK." >&2
+    exit 1
+fi
+
 echo "OK: ${checked}/${total} paths present"
 exit 0

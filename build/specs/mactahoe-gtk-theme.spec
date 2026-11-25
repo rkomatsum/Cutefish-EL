@@ -18,8 +18,14 @@ BuildArch:      noarch
 # process some XML assets). glib2-devel (glib-compile-resources) is a third
 # real dependency of that same function: the README's "Install from source
 # deps" section does list it by name for Fedora/RedHat, it was just missed
-# on the first pass here. sudo is required too, for an unrelated
-# reason documented in %%install below. The README also lists optipng and
+# on the first pass here. sudo is required too, for an unrelated reason:
+# install.sh sources libs/lib-core.sh, which unconditionally evaluates
+# SUDO_BIN="$(command -v sudo)" near the top of the file (not gated by any
+# "if present" check). Under rpmbuild's `set -Eeo pipefail` environment, a
+# missing sudo binary makes that assignment's command substitution fail,
+# which aborts the whole script via the ERR trap before any theme files
+# are written -- confirmed by an actual trial run in this project's build
+# image. The README also lists optipng and
 # inkscape as "(optional for asset rendering)" -- confirmed by source
 # inspection (src/assets/*/render-*.sh) to be used *only* by standalone
 # asset-regeneration scripts that install.sh never calls; optipng is kept
