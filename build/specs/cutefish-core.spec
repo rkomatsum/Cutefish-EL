@@ -79,14 +79,6 @@ BuildRequires:  ffmpeg-free-devel
 BuildRequires:  mesa-libgbm-devel
 BuildRequires:  pipewire-devel
 
-%description
-Cutefish core: the session/compositor-launch binaries
-(cutefish-session, cutefish-wayland-session), the privileged system
-services (applications-folder, locales, privacy, appearance/GTK sync
-via cutefish-services), the polkit authentication agent, and the
-screen recorder, plus their systemd units, D-Bus policy/service
-files, polkit actions and udev rules.
-
 # This component links against cutefish-toolkit's libraries at runtime
 # (same rationale as cutefish-framework.spec, Task 3). cutefish-services
 # additionally links against cutefish-framework's display/packagekit/
@@ -96,6 +88,14 @@ files, polkit actions and udev rules.
 # cutefish-framework-devel above.
 Requires:       cutefish-toolkit%{?_isa}
 Requires:       cutefish-framework%{?_isa}
+
+%description
+Cutefish core: the session/compositor-launch binaries
+(cutefish-session, cutefish-wayland-session), the privileged system
+services (applications-folder, locales, privacy, appearance/GTK sync
+via cutefish-services), the polkit authentication agent, and the
+screen recorder, plus their systemd units, D-Bus policy/service
+files, polkit actions and udev rules.
 
 %prep
 %autosetup -n cutefish-core-%{commit}

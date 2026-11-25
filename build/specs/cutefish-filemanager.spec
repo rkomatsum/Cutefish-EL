@@ -65,6 +65,13 @@ BuildRequires:  libarchive-devel
 BuildRequires:  lzfse-devel
 BuildRequires:  xz-devel
 
+# Links against cutefish-toolkit's libraries at runtime (same rationale
+# as cutefish-framework.spec/cutefish-core.spec/cutefish-compositor.spec)
+# and against cutefish-framework's CutefishFiles library (per the task
+# brief's "Consumes" line: the CutefishFiles cmake package).
+Requires:       cutefish-toolkit%{?_isa}
+Requires:       cutefish-framework%{?_isa}
+
 %description
 Cutefish file manager: the cutefish-filemanager GUI application, its
 background daemon (cutefish-filemanager-daemon, exposing the
@@ -72,13 +79,6 @@ org.cutefish.FileOperations/FileManager1/FilePreview D-Bus services)
 and the remote/removable filesystem mount helper (cutefish-mountd,
 exposing org.cutefish.Mounts1), plus their D-Bus service files, polkit
 rules, desktop entry and translations.
-
-# Links against cutefish-toolkit's libraries at runtime (same rationale
-# as cutefish-framework.spec/cutefish-core.spec/cutefish-compositor.spec)
-# and against cutefish-framework's CutefishFiles library (per the task
-# brief's "Consumes" line: the CutefishFiles cmake package).
-Requires:       cutefish-toolkit%{?_isa}
-Requires:       cutefish-framework%{?_isa}
 
 %prep
 %autosetup -n filemanager-%{commit}

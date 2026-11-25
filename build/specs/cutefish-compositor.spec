@@ -72,13 +72,6 @@ BuildRequires:  pam-devel
 BuildRequires:  libxcb-devel
 BuildRequires:  xcb-util-devel
 
-%description
-Cutefish compositor: the Wayland compositor/shell itself
-(cutefish-compositor), the display configuration CLI
-(cutefish-displayctl), the screenshot/screen-recording picker
-(cutefish-screenshot), and the privileged login/unlock authentication
-helper (cutefish-auth-helper) with its PAM service files.
-
 # This component links against cutefish-toolkit's libraries at runtime
 # (same rationale as cutefish-framework.spec and cutefish-core.spec).
 # It additionally links against cutefish-framework's CutefishClients
@@ -86,6 +79,13 @@ helper (cutefish-auth-helper) with its PAM service files.
 # REQUIRED) discovered above.
 Requires:       cutefish-toolkit%{?_isa}
 Requires:       cutefish-framework%{?_isa}
+
+%description
+Cutefish compositor: the Wayland compositor/shell itself
+(cutefish-compositor), the display configuration CLI
+(cutefish-displayctl), the screenshot/screen-recording picker
+(cutefish-screenshot), and the privileged login/unlock authentication
+helper (cutefish-auth-helper) with its PAM service files.
 
 %prep
 %autosetup -n cutefish-compositor-%{commit}

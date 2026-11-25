@@ -60,17 +60,17 @@ BuildRequires:  abseil-cpp-devel
 # scripts/fetch-pdfium.sh needs curl/git/base64, all already pulled in
 # above or part of the base image.
 
-%description
-Cutefish desktop framework: the client libraries used by Cutefish shell
-components to talk to system services (accounts, appearance, audio,
-bluez, display, fprint, networkmanager, packagekit, powerprofiles,
-timedate, upower), plus the files and PDF (PDFium-backed) libraries.
-
 # The client libraries built here link against libcutefish-toolkit*.so.1
 # at runtime (per the task brief). Rpmbuild's automatic ELF dependency
 # generator would likely infer this anyway, but it is declared explicitly
 # per the brief.
 Requires:       cutefish-toolkit%{?_isa}
+
+%description
+Cutefish desktop framework: the client libraries used by Cutefish shell
+components to talk to system services (accounts, appearance, audio,
+bluez, display, fprint, networkmanager, packagekit, powerprofiles,
+timedate, upower), plus the files and PDF (PDFium-backed) libraries.
 
 %package devel
 Summary:        Development files for %{name}

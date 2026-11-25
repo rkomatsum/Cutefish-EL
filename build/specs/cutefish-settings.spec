@@ -65,13 +65,6 @@ BuildRequires:  git
 BuildRequires:  libXcursor-devel
 BuildRequires:  libXfixes-devel
 
-%description
-Cutefish system settings: the cutefish-settings GUI application for
-configuring appearance, network, bluetooth, accounts, display, power,
-date/time, cursor theme and other desktop settings, plus its desktop
-entry, translations and polkit rules for date/time and device-name
-changes.
-
 # Links against cutefish-toolkit's libraries at runtime (same rationale
 # as cutefish-framework.spec/cutefish-core.spec/cutefish-compositor.spec/
 # cutefish-filemanager.spec) and against cutefish-framework's client
@@ -79,6 +72,13 @@ changes.
 # brief's "Consumes" line.
 Requires:       cutefish-toolkit%{?_isa}
 Requires:       cutefish-framework%{?_isa}
+
+%description
+Cutefish system settings: the cutefish-settings GUI application for
+configuring appearance, network, bluetooth, accounts, display, power,
+date/time, cursor theme and other desktop settings, plus its desktop
+entry, translations and polkit rules for date/time and device-name
+changes.
 
 %prep
 %autosetup -n settings-%{commit}
