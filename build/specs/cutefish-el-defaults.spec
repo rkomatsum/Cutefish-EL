@@ -4,10 +4,14 @@ Release:        1%{?dist}
 Summary:        Cutefish-EL default session configuration and SDDM enablement
 
 License:        MIT
-URL:            https://github.com/cutefishos
+URL:            https://github.com/rkomatsum/Cutefish-EL
 BuildArch:      noarch
 
 Requires:       sddm
+Requires:       mactahoe-icon-theme
+Requires:       google-noto-sans-fonts
+Requires:       cutefish-core
+Requires(post): systemd
 
 %description
 Project-specific glue package for Cutefish-EL: ships the default
@@ -51,11 +55,26 @@ FixedFont=Noto Mono
 EOF
 
 %files
+%dir %{_sysconfdir}/skel/.config/cutefish
 %config(noreplace) %{_sysconfdir}/skel/.config/cutefish/services.conf
 
 %post
-systemctl enable sddm.service >/dev/null 2>&1 || :
-systemctl set-default graphical.target >/dev/null 2>&1 || :
+# $1 -eq 1: fresh install only. On upgrade ($1 > 1) these must NOT re-run:
+# re-running systemctl set-default/enable on every upgrade would silently
+# overwrite an admin who deliberately chose multi-user.target, or a
+# different display manager, after the initial install. Standard RPM
+# %%post convention -- see rpm(8), "Triggers and Scriplets".
+#
+# stderr is intentionally left unredirected (not sent to /dev/null): a
+# real failure here (e.g. "File exists" if something else already owns
+# display-manager.service) should still be visible in the transaction
+# log, even though `|| :` deliberately keeps it from aborting the
+# package transaction -- matching this project's "no swallowed stderr"
+# convention everywhere else in build/.
+if [ "$1" -eq 1 ]; then
+    systemctl enable sddm.service || :
+    systemctl set-default graphical.target || :
+fi
 
 %changelog
 * Wed Nov 25 2026 Cutefish-EL packaging <packaging@cutefish-el.local> - 0.1-1
