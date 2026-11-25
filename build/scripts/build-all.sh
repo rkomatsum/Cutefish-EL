@@ -13,10 +13,27 @@
 #      are independent noarch data packages built last in this group.)
 #   2. The 2 MacTahoe theme specs: mactahoe-gtk-theme -> mactahoe-icon-theme
 #      (no dependency between them; this is just the order Tasks 11/12 used).
-#   3. vendor-epel-runtime.sh -- vendors the EPEL-only runtime closure.
-#   4. sign-repo.sh -- signs every RPM, indexes repodata/, detached-signs
+#   3. vendor-epel-runtime.sh -- vendors the EPEL-only runtime closure
+#      (this is also where `sddm` itself gets vendored -- it's one of the
+#      seeds the BFS starts from, see that script).
+#   4. Build cutefish-el-defaults.spec (Plan 2). Placed after step 3, not
+#      before: this package's `Requires: sddm` is a runtime dependency, not
+#      a BuildRequires, so rpmbuild itself never checks it and nothing
+#      stops this spec from building earlier -- but building it here keeps
+#      the pipeline's reading order matching the real install-time
+#      dependency ("the sddm this package wants to see enabled already
+#      exists in the repo by the time this is built"), and it has no
+#      BuildRequires of its own, so there is no correctness reason to put
+#      it anywhere else. It does need cutefish-core, mactahoe-icon-theme
+#      and the MacTahoe specs already built on disk for build-rpm.sh's
+#      scratch-repo indexing to see them, which step 1/2 already covers.
+#   5. vendor-artcraft-launcher.sh -- vendors the pinned artcraft-launcher
+#      binary RPM release (Plan 2), alongside vendor-epel-runtime.sh since
+#      both are vendoring steps with no dependency on each other or on any
+#      spec build above.
+#   6. sign-repo.sh -- signs every RPM, indexes repodata/, detached-signs
 #      repomd.xml.
-#   5. test-cleanroom-install.sh -- the real end-to-end gate.
+#   7. test-cleanroom-install.sh -- the real end-to-end gate.
 #
 # Each build-rpm.sh invocation is run from a fresh container, but all of
 # them share the same build/repo-staging/ directory on the host, which is
@@ -64,6 +81,15 @@ MACTAHOE_SPECS=(
     mactahoe-icon-theme.spec
 )
 
+# Plan 2 addition (final-review fix, finding I1): this spec was committed
+# in Task 15 of Plan 2 but never added here, so a clean run from an empty
+# repo-staging/ would reach test-cleanroom-install.sh without this RPM (or
+# artcraft-launcher's, see the vendor-artcraft-launcher.sh stage below)
+# ever having been built, and fail there with "No match for argument:
+# cutefish-el-defaults". See the stage-order comment above for why this is
+# built after vendor-epel-runtime.sh rather than before.
+CUTEFISH_EL_DEFAULTS_SPEC="cutefish-el-defaults.spec"
+
 if [[ -d "${REPO_STAGING}" ]] && find "${REPO_STAGING}" -mindepth 1 -maxdepth 4 \( -iname '*.rpm' \) -print -quit | grep -q .; then
     echo "WARNING: ${REPO_STAGING} already contains RPMs. This script does not clear it" >&2
     echo "         automatically (to avoid silently deleting work). If you want a truly" >&2
@@ -91,6 +117,10 @@ for spec in "${MACTAHOE_SPECS[@]}"; do
 done
 
 run_stage "vendor EPEL-only runtime closure" "${SCRIPT_DIR}/vendor-epel-runtime.sh"
+
+run_stage "build ${CUTEFISH_EL_DEFAULTS_SPEC}" "${SCRIPT_DIR}/build-rpm.sh" "${CUTEFISH_EL_DEFAULTS_SPEC}"
+
+run_stage "vendor artcraft-launcher" "${SCRIPT_DIR}/vendor-artcraft-launcher.sh"
 
 run_stage "sign and index the repo" "${SCRIPT_DIR}/sign-repo.sh"
 

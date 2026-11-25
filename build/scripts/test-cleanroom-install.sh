@@ -23,10 +23,17 @@
 #     actually checked against the real repo contents, the way a real user's
 #     dnf would.
 #
-# The 11 top-level packages are exactly the set Task 14's own clean-room run
-# used (see build/repo-staging/ -- this intentionally does NOT also list the
-# vendored EPEL-only runtime closure from Task 13, which dnf must resolve on
-# its own from the same repo for the install to succeed at all).
+# The 19 top-level packages below are the full Plan 1 + Plan 2 top-level set
+# (9 Cutefish component packages + 2 MacTahoe theme packages + sddm +
+# cutefish-el-defaults + artcraft-launcher + firefox + the 4 printing
+# packages). This intentionally does NOT also list the vendored EPEL-only
+# runtime closure (vendor-epel-runtime.sh), which dnf must resolve on its
+# own from the same repo for the install to succeed at all.
+#
+# (Stale-comment fix, final-review finding I1: this used to say "11
+# top-level packages", from when it only covered Task 14's Plan 1 set,
+# before Plan 2 added sddm/cutefish-el-defaults/artcraft-launcher/firefox/
+# printing to the array below without updating this comment.)
 #
 # Exit 0 only if the install genuinely succeeds under gpgcheck=1/
 # repo_gpgcheck=1 with no EPEL repo ever configured. Exit non-zero with a
