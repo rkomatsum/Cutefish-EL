@@ -31,8 +31,9 @@
 #      BaseOS/AppStream.
 #
 # The resulting package-name list is written to
-# build/manifests/epel-vendor.expected.txt, and every one of those
-# packages is downloaded (`dnf download --resolve`) into
+# build/manifests/epel-vendor.expected.txt, and every one of those exact
+# package names is downloaded (`dnf download`, deliberately WITHOUT
+# --resolve -- see the final-review fix, finding I5, inline below) into
 # build/repo-staging/{x86_64,noarch}/ (sorted by each RPM's actual arch).
 #
 # Usage: build/scripts/vendor-epel-runtime.sh
@@ -170,23 +171,42 @@ podman run --rm \
         echo "==> Final EPEL-only closure: ${n} packages" >&2
         cat /work/manifests/epel-vendor.expected.txt >&2
 
-        echo "==> Downloading resolved RPMs into /work/repo-staging" >&2
+        # (Final-review fix, finding I5): no --resolve here. --resolve made
+        # `dnf download` also fetch every one of these package own
+        # dependencies that is not already present in the build image --
+        # including real AppStream packages (qt6-qtbase, freerdp-libs,
+        # libxkbfile, glx-utils, the xcb-util-* family, and more), which do
+        # not need vendoring at all: the clean-room target already enables
+        # baseos/appstream/crb, so plain `dnf install` resolves those there
+        # at install time, exactly like every other non-EPEL dependency in
+        # this repo. Downloading only the exact closure names keeps this
+        # script output to "the real EPEL-only gap" instead of also
+        # re-shipping, and re-signing with this project own key, roughly 20
+        # packages Rocky own AppStream already provides -- which previously
+        # created ambiguity about which repo "wins" at install time.
+        echo "==> Downloading EPEL-only closure RPMs (exact names, no --resolve) into /work/repo-staging" >&2
         mkdir -p /work/repo-staging/x86_64 /work/repo-staging/noarch
         mapfile -t closure_names < /work/manifests/epel-vendor.expected.txt
-        dnf download --resolve --destdir=/work/repo-staging "${closure_names[@]}"
 
-        echo "==> Sorting downloaded RPMs by arch" >&2
+        dnf download --destdir=/work/repo-staging "${closure_names[@]}"
+
+        echo "==> Sorting this run'"'"'s downloaded RPMs by arch" >&2
+        this_run_files=()
         for f in /work/repo-staging/*.rpm; do
             [[ -e "${f}" ]] || continue
             arch="$(rpm -qp --qf "%{arch}" "${f}")"
             if [[ "${arch}" == "noarch" ]]; then
-                mv -v "${f}" /work/repo-staging/noarch/
+                dest="/work/repo-staging/noarch/$(basename "${f}")"
+                mv -v "${f}" "${dest}"
             else
-                mv -v "${f}" /work/repo-staging/x86_64/
+                dest="/work/repo-staging/x86_64/$(basename "${f}")"
+                mv -v "${f}" "${dest}"
             fi
+            this_run_files+=( "${dest}" )
         done
+        echo "    ($(printf "%s\n" "${this_run_files[@]:-}" | grep -c . || true) RPM(s) downloaded by this run)" >&2
 
-        # `dnf download --resolve` is trusted to abort via `set -e` on a hard
+        # `dnf download` is trusted to abort via `set -e` on a hard
         # failure, but it can still finish with exit 0 while quietly skipping
         # a name it could not actually produce an RPM for. Enforce, inside
         # the script itself rather than as an after-the-fact manual check,
@@ -209,6 +229,39 @@ podman run --rm \
             exit 1
         fi
         echo "    OK: all ${#closure_names[@]} resolved names have a downloaded RPM on disk" >&2
+
+        # (Final-review fix, finding I5) The inverse check: the one above
+        # only proves nothing *expected* is missing, not that nothing
+        # *unexpected* also landed in staging from this run. Without
+        # --resolve this should be moot by construction (dnf download of
+        # an exact name list downloads exactly those names), but assert it
+        # rather than assume it, and separately double-check that no
+        # EXCLUDE_NAMES entry (e.g. sddm-wayland-plasma) is among this
+        # run'"'"'s downloaded files either.
+        echo "==> Verifying no UNEXPECTED RPM was staged by this run" >&2
+        unexpected=()
+        excluded_but_staged=()
+        for f in "${this_run_files[@]:-}"; do
+            [[ -e "${f}" ]] || continue
+            fname="$(rpm -qp --qf "%{name}" "${f}")"
+            if ! grep -qxF "${fname}" <<<"$(printf "%s\n" "${closure_names[@]}")"; then
+                unexpected+=( "${fname} (${f})" )
+            fi
+            for x in ${EXCLUDE_NAMES}; do
+                [[ "${fname}" == "${x}" ]] && excluded_but_staged+=( "${fname} (${f})" )
+            done
+        done
+        if [[ ${#unexpected[@]} -gt 0 ]]; then
+            echo "FATAL: ${#unexpected[@]} RPM(s) staged by this run are not in epel-vendor.expected.txt:" >&2
+            printf "    %s\n" "${unexpected[@]}" >&2
+            exit 1
+        fi
+        if [[ ${#excluded_but_staged[@]} -gt 0 ]]; then
+            echo "FATAL: ${#excluded_but_staged[@]} RPM(s) on EXCLUDE_NAMES were staged by this run anyway:" >&2
+            printf "    %s\n" "${excluded_but_staged[@]}" >&2
+            exit 1
+        fi
+        echo "    OK: every RPM staged by this run (${#this_run_files[@]} total) is accounted for in the closure, and no EXCLUDE_NAMES entry was staged" >&2
     '
 
 echo "==> Done."
