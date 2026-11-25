@@ -100,6 +100,15 @@ Requires:       cutefish-framework%{?_isa}
 %cmake_install
 
 %files
+# Unlike cutefish-toolkit/cutefish-core/cutefish-framework (Tasks 2-4),
+# where the bare "%%license LICENSE" form auto-copies the source tree's
+# top-level LICENSE into %%{_datadir}/licenses/%%{name}/ for us, this
+# component's own CMakeLists.txt already installs these 6 files directly
+# under that same path via install(FILES ...) (upstream CMakeLists.txt:989
+# for LICENSE/LICENSE.chromium/LICENSE.sommelier, :996-997 for the three
+# *.xml protocol license files). They are therefore listed here by their
+# real absolute path instead of the auto-copy form, to match what
+# %%cmake_install actually puts on disk.
 %license %{_datadir}/licenses/%{name}/LICENSE
 %license %{_datadir}/licenses/%{name}/LICENSE.chromium
 %license %{_datadir}/licenses/%{name}/LICENSE.sommelier
