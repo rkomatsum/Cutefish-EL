@@ -25,10 +25,29 @@ packaging-only, written for this project.
 
 %install
 mkdir -p %{buildroot}%{_sysconfdir}/skel/.config/cutefish
+# NOTE (final-review fix, finding C1): the real settings key Cutefish's
+# ThemeManager reads is "Appearance/Font" (confirmed against the actual
+# source, cutefish-core/cutefish-services/appearance/thememanager.cpp:
+# `static const std::string s_systemFontName = "Appearance/Font";`).
+# "SystemFontName" is only the C++ *variable* name, never a literal
+# settings key -- using it here as the key would make this setting
+# silently no-op. The on-disk INI key is just "Font" within the
+# [Appearance] group (the "Appearance/" prefix is the group name).
+#
+# NOTE (final-review fix, finding I2): this file's IconTheme is the one
+# setting that genuinely gets synced to GTK automatically, via
+# ThemeManager::updateGtk3Config() -- but only the GTK *icon* theme.
+# Current Cutefish hard-codes the GTK *widget* theme to Adwaita/
+# Adwaita-dark (gtksettings.cpp: `gtkTheme = darkMode ? "Adwaita-dark" :
+# "Adwaita"`) with no settable override, so mactahoe-gtk-theme is
+# installed and available but never automatically made the active GTK
+# widget theme. That gap is formally descoped from this plan -- see
+# Diseno-Plan2-Tema-Sesion-Impresion.md, "Known gaps carried into Plan 3".
 cat > %{buildroot}%{_sysconfdir}/skel/.config/cutefish/services.conf <<'EOF'
 [Appearance]
 IconTheme=MacTahoe-light
-SystemFontName=Noto Sans
+Font=Noto Sans
+FixedFont=Noto Mono
 EOF
 
 %files
