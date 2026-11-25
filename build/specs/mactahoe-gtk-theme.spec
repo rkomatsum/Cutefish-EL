@@ -15,9 +15,10 @@ BuildArch:      noarch
 # sassc/libxml2 (xmllint) are the README's documented "install from source"
 # dependencies that install.sh actually exercises (libs/lib-install.sh
 # install_theme_deps(): sassc to compile the theme's .scss, xmllint to
-# process some XML assets). glib2-devel (glib-compile-resources) is a third,
-# real dependency of that same function that the README doesn't call out by
-# package name but the source does. sudo is required too, for an unrelated
+# process some XML assets). glib2-devel (glib-compile-resources) is a third
+# real dependency of that same function: the README's "Install from source
+# deps" section does list it by name for Fedora/RedHat, it was just missed
+# on the first pass here. sudo is required too, for an unrelated
 # reason documented in %%install below. The README also lists optipng and
 # inkscape as "(optional for asset rendering)" -- confirmed by source
 # inspection (src/assets/*/render-*.sh) to be used *only* by standalone
@@ -36,7 +37,7 @@ than a CMake build -- this project never ships a CMake manifest for it.
 Installed system-wide under %{_datadir}/themes/ (not the script's
 user-home ~/.themes default), as the default GTK-app theming for
 Cutefish-EL's Tahoe-inspired desktop look. Only a single explicit
-color/opacity variant (Dark, normal opacity) is installed, not every
+color/opacity variant (Light, normal opacity) is installed, not every
 combination upstream's installer can produce, to keep package size down.
 
 %prep
@@ -72,9 +73,12 @@ mkdir -p %{buildroot}%{_datadir}/themes
 #      defaults to the single 'default' variant when -t is left unset --
 #      so no -t flag is needed to satisfy the plan's "single explicit
 #      variant, not all" intent on that axis. We pick a single explicit
-#      *color* variant via "-c dark" instead (matching this whole
-#      project's dark/Tahoe-first direction), since leaving -c unset would
-#      install BOTH Light and Dark top-level theme directories.
+#      *color* variant via "-c light" instead (the safer general-purpose
+#      default for a GTK theme -- GTK apps' own expected default look, and
+#      it matches Cutefish's native shell default of light-during-the-day
+#      rather than permanently forcing dark chrome on every GTK app), since
+#      leaving -c unset would install BOTH Light and Dark top-level theme
+#      directories.
 #   2. "-o normal" pins a single opacity variant for the same reason: left
 #      unset, install.sh installs BOTH 'normal' and 'solid' opacity
 #      variants (doubling installed size, confirmed by trial: ~11 MiB vs.
@@ -96,7 +100,7 @@ mkdir -p %{buildroot}%{_datadir}/themes
 # This is harmless here -- build-rpm.sh's container is throwaway -- but it
 # does mean that helper app is not part of this package; only
 # %{_datadir}/themes/MacTahoe*/ (built via -d) is.
-./install.sh --silent-mode -d %{buildroot}%{_datadir}/themes -n MacTahoe -c dark -o normal
+./install.sh --silent-mode -d %{buildroot}%{_datadir}/themes -n MacTahoe -c light -o normal
 
 %files
 %license COPYING
@@ -105,5 +109,5 @@ mkdir -p %{buildroot}%{_datadir}/themes
 %changelog
 * Wed Nov 25 2026 Cutefish-EL packaging <packaging@cutefish-el.local> - 0.1-1
 - Initial RPM packaging of mactahoe-gtk-theme, driving upstream's install.sh
-  into %{_datadir}/themes (system-wide) with a single explicit Dark/normal
+  into %{_datadir}/themes (system-wide) with a single explicit Light/normal
   variant, pinned to commit %{commit}.
