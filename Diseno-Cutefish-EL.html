@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Estado del proyecto Cutefish-EL</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1c1c1e; --muted: #6e6e73; --accent: #0a84ff;
+    --code-bg: #f2f2f7; --border: #e5e5ea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1e; --fg: #f2f2f7; --muted: #a1a1a6; --accent: #409cff;
+      --code-bg: #2c2c2e; --border: #3a3a3c; }
+  }
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    max-width: 860px; margin: 0 auto; padding: 24px 16px 64px;
+    line-height: 1.55;
+  }
+  h1 { font-size: 1.8rem; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+  h2 { font-size: 1.35rem; margin-top: 2.2em; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  h3 { font-size: 1.08rem; margin-top: 1.6em; color: var(--accent); }
+  code { background: var(--code-bg); padding: 0.15em 0.4em; border-radius: 6px; font-size: 0.92em; }
+  pre { background: var(--code-bg); padding: 12px 16px; border-radius: 10px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  ul, ol { padding-left: 1.4em; }
+  li { margin: 0.3em 0; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+  a { color: var(--accent); }
+  p { margin: 0.6em 0; }
+</style>
+</head>
+<body>
+<h1>Diseño: Cutefish-EL</h1>
+<p>Documento de diseño del proyecto, para aprobación antes de pasar a la planificación de construcción (specs RPM, repo propio, pipeline de ISO). Complementa <code>Estado.md</code> (registro del proceso) y <code>Build-Cutefish-EL.md</code> (fuentes originales).</p>
+<h2>Intención y por qué</h2>
+<p>Construir una distribución Linux instalable, "Cutefish-EL", basada en Rocky Linux 10.3, que lleve el escritorio Cutefish (y la estética Tahoe vía los temas MacTahoe) al ecosistema RHEL/Rocky, en español e inglés. Sin número de versión por ahora; si llegara a tenerlo, sería 1.0.</p>
+<p>Un spike de compilación (ver <code>Estado.md</code>) ya confirmó que los 7 componentes requeridos de Cutefish (toolkit, framework, core, compositor, filemanager, icons, wallpapers) compilan e instalan en Rocky Linux 10.3 sin tocar código fuente, usando BaseOS/AppStream/CRB + EPEL. El proyecto es viable; lo que queda es trabajo de empaquetado e integración conocido, no una incógnita de "¿funciona?".</p>
+<h2>Objetivos</h2>
+<ul>
+<li>ISO instalable para x86_64, basada en Rocky Linux 10.3, usable desde USB o grabada en DVD.</li>
+<li>Cutefish como escritorio por defecto (y único) del sistema instalado.</li>
+<li>Iconos MacTahoe-icon-theme y tema MacTahoe-gtk-theme aplicados por defecto a las apps GTK; el shell nativo de Cutefish (no GTK) ajustado a una paleta inspirada en Tahoe usando su propio sistema de <code>ColorId</code>/<code>accentColor</code>.</li>
+<li>Interfaz en español e inglés, tanto en el instalador como en el escritorio.</li>
+<li>Conjunto de paquetes: grupo "Minimal Install" de Rocky + CUPS + HPLIP + paquetes relacionados de impresión + la pila de Cutefish + los temas. Nada de más.</li>
+<li>Instalación completamente offline: ni el USB/DVD ni el sistema instalado dependen de tener red (ver "Constraints" sobre EPEL).</li>
+<li>Tamaño que permita grabar en un DVD de capa simple (4.7 GB) sin apretar — referencia: <code>minimal.iso</code> de Rocky pesa ~1.6 GB.</li>
+</ul>
+<h2>No-objetivos (fuera de alcance por ahora)</h2>
+<ul>
+<li>Soporte multi-arquitectura (aarch64, etc.): solo x86_64.</li>
+<li>Infraestructura de versionado/releases: no aplica mientras no se numere.</li>
+<li>Componentes opcionales de Cutefish no esenciales para un escritorio funcional: <code>video-player</code>, <code>calculator</code>, <code>calendar</code>, <code>preview</code>, <code>system-monitor</code>, <code>cutefish-computer-use</code>, <code>qt-plugins</code>, <code>cutefish-dm</code> quedan fuera del primer corte (se pueden añadir después sin rediseñar nada).</li>
+<li>Desarrollo de aplicaciones Cutefish nuevas: este proyecto empaqueta, tematiza e integra: no modifica el código de Cutefish salvo que algo no compile (no fue el caso en el spike).</li>
+</ul>
+<h2>Anti-objetivos (que harían fallar el proyecto aunque "funcione")</h2>
+<ul>
+<li>Que la ISO crezca tanto que no entre en un DVD de capa simple.</li>
+<li>Que instalar desde USB/DVD requiera conexión a internet.</li>
+<li>Que el shell nativo de Cutefish se quede con su aspecto por defecto mientras solo las apps GTK se ven "Tahoe" — rompería el objetivo central de la estética.</li>
+<li>Romper la gestión de paquetes esperada de una base RHEL/Rocky (paquetes que choquen con BaseOS/AppStream, o que no se puedan actualizar luego vía un repo propio normal).</li>
+</ul>
+<h2>Restricciones</h2>
+<ul>
+<li>Base exacta: Rocky Linux <strong>10.3</strong>, x86_64.</li>
+<li>Máquina de build real del usuario: Debian 13 (trixie) con Podman. La compilación/empaquetado para Rocky 10 ocurre dentro de contenedores Rocky 10 (ya probado con el contenedor <code>cutefish-spike</code>), no nativamente en el host.</li>
+<li>Cutefish no tiene empaquetado RPM oficial ni soporte RHEL/Rocky documentado: este proyecto es quien escribe y mantiene todos los <code>.spec</code>.</li>
+<li>Dependencias que solo existen en <strong>EPEL</strong> (no en Rocky base): <code>ffmpeg-free</code>/<code>ffmpeg-free-devel</code> (y los <code>libav<em>-free</code> que expone con los nombres pkgconfig estándar <code>libavcodec</code>/<code>libavformat</code>/<code>libavutil</code>/<code>libswscale</code>), <code>highway</code>/<code>highway-devel</code>, <code>abseil-cpp</code>/<code>abseil-cpp-devel</code>, <code>libheif-devel</code>, <code>libjxl-devel</code>, <code>libseat</code>/<code>libseat-devel</code>, <code>lzfse</code>/<code>lzfse-devel</code>. Para que la instalación sea offline, estos paquetes binarios (los de </em>runtime*, no los <code>-devel</code>, que solo hacen falta al compilar) deben venir copiados dentro del repo propio de Cutefish-EL embebido en la ISO, no depender de que el sistema instalado tenga EPEL habilitado.</li>
+<li><code>MacTahoe-gtk-theme</code> y <code>MacTahoe-icon-theme</code> son solo-fuente (<code>install.sh</code>), sin RPM ni distribución empaquetada, y por defecto instalan en rutas de usuario (<code>~/.themes</code>, <code>~/.local/share/icons</code>). Hace falta un <code>.spec</code> propio que ejecute (o reimplemente) esa lógica apuntando a rutas de sistema (<code>/usr/share/themes</code>, <code>/usr/share/icons</code>).</li>
+<li>El icon theme propio de Cutefish ("Cutefish", en <code>/usr/share/icons/Cutefish</code>, con <code>index.theme</code> real tipo freedesktop, <code>Inherits=hicolor,breeze</code>) debe convivir con MacTahoe, no reemplazarse a la fuerza — MacTahoe se activa como predeterminado vía el servicio de apariencia de Cutefish (<code>setIconTheme()</code>), dejando "Cutefish" disponible como alternativa/fallback.</li>
+<li>El terminal de Cutefish requiere un toolchain Zig 0.17.1 fijado y <code>libghostty-vt</code> — <strong>no probado en el spike</strong>; es un riesgo de empaquetado aparte, pendiente de su propia verificación.</li>
+</ul>
+<h2>Hallazgos relevantes ya resueltos (no vuelven a discutirse)</h2>
+<ul>
+<li><strong>Licencias de MacTahoe — sí se pueden redistribuir</strong>: <code>MacTahoe-gtk-theme</code> es MIT (archivo <code>COPYING</code>), <code>MacTahoe-icon-theme</code> es GPL-3.0 (archivo <code>COPYING</code>). Ambas permiten empaquetar y redistribuir dentro de la ISO; GPL-3.0 exige mantener la licencia y el acceso a la fuente del icon theme (ya público en GitHub), nada que bloquee el plan.</li>
+<li><strong>Display/login manager — resuelto, no quedó un vacío</strong>: el grupo "Minimal Install" de Rocky no trae gestor de sesión/login, y <code>cutefish-dm</code> (el propio de Cutefish) está en "no-objetivos" junto a los componentes pesados/irrelevantes, lo cual dejaba sin resolver cómo arranca la sesión. <strong>Mi llamada</strong>: usar <strong>SDDM</strong> (ya maduro, disponible en AppStream, usado por los spins KDE de Rocky/Fedora) configurado para lanzar <code>cutefish-wayland.desktop</code>, el <code>.desktop</code> de sesión que <code>cutefish-core</code> ya instala. <code>cutefish-dm</code> queda como mejora futura opcional (integración más fina con el look de Cutefish), no bloqueante para el primer corte.</li>
+<li><strong><code>settings</code> y <code>xdg-desktop-portal-cutefish</code> — verificados, no solo asumidos</strong>: se compilaron realmente en el contenedor del spike (ambos <code>exit 0</code>, sin dependencias nuevas: solo <code>libsystemd</code>, <code>libpipewire-0.3</code>, <code>wayland-client</code>, <code>gbm</code>, <code>libdrm</code>, <code>wayland-protocols</code>, ya cubiertos). Quedan confirmados para el primer corte igual que los 7 requeridos; solo <code>terminal</code> sigue condicionado (ver restricciones).</li>
+<li><strong>Firma del repo propio</strong>: para no comprometer el modelo de confianza de paquetes de una base RHEL/Rocky, el repo de Cutefish-EL se firma con una clave GPG propia del proyecto, embebida en la ISO y pre-confiada por el kickstart (no <code>gpgcheck=0</code>). Así el sistema instalado puede seguir recibiendo actualizaciones de ese mismo repo sin romper las expectativas normales de <code>dnf</code>.</li>
+<li><strong>i18n del escritorio</strong>: Cutefish ya mantiene catálogos <code>es.po</code> reales en sus repos (confirmado en el spike: <code>cutefish-toolkit</code> instaló <code>/usr/share/locale/es/LC_MESSAGES/...mo</code> sin trabajo adicional). El requisito de español e inglés en el escritorio está prácticamente resuelto por upstream; el trabajo pendiente es solo revisión/completitud de esas traducciones, no crearlas desde cero.</li>
+<li><strong>i18n del instalador</strong>: Anaconda (el instalador de Rocky) ya soporta selección de idioma incluyendo español de forma nativa — no hace falta trabajo adicional ahí, solo verificar que el repo propio no rompa esa selección.</li>
+<li><strong>Theming de apps GTK</strong>: Cutefish ya tiene un mecanismo nativo para esto (<code>ThemeManager::updateGtk3Config()</code> vía el servicio D-Bus <code>org.cutefish.Services.Appearance</code>), no hay que inventar la sincronización.</li>
+</ul>
+<h2>Enfoques considerados</h2>
+<h3>Para la pregunta "¿esto es viable?" (ya resuelta)</h3>
+<ul>
+<li><strong>A — spike primero</strong> (elegido y ejecutado): verificar compilación real en un contenedor Rocky 10 antes de invertir en empaquetado/ISO. Resultado: viable, ver <code>Estado.md</code>.</li>
+<li>B — ir directo al pipeline completo. Descartado por mayor riesgo de bloqueo tardío.</li>
+</ul>
+<h3>Para construir la ISO (decisión de esta etapa — mi recomendación, corregible)</h3>
+<ol>
+<li><strong>Remasterizar <code>minimal.iso</code> oficial con <code>xorriso</code></strong> (recomendado): partir de la ISO minimal ya firmada y validada de Rocky, añadirle dentro un directorio con nuestro propio repo (paquetes de Cutefish + temas + los runtimes de EPEL que necesitamos embebidos) y un kickstart/grupo de software propio ("Cutefish-EL Desktop") que Anaconda pueda instalar. Reutiliza todo el arranque UEFI/BIOS/Secure Boot ya correcto de Rocky; el trabajo se concentra en "construir los RPMs y sumarlos a un repo", que es exactamente lo que hace falta de todos modos. Menos elegante que una build desde cero, pero es la ruta más corta a una ISO instalable real y comprobable.</li>
+<li><strong><code>lorax</code>/<code>livemedia-creator</code> con kickstart y repos propios</strong>: más parecido a cómo Rocky construye su propia ISO oficial; más control fino (branding del instalador, imágenes <code>product.img</code>/<code>updates.img</code>), pero mucho más tooling nuevo que aprender para un primer resultado. Buen candidato para una segunda iteración si el enfoque 1 resulta limitado.</li>
+<li><strong>Compose completo con <code>pungi</code></strong>: lo que usa la ingeniería de release de Rocky/CentOS para construir point releases oficiales. Correcto pero muy por encima de lo que necesita un respin individual/comunitario.</li>
+</ul>
+<p><strong>Mi llamada</strong>: empezar por el enfoque 1 (remaster de <code>minimal.iso</code> + repo propio + kickstart), y pasar al 2 solo si hace falta más control del que el remaster permite.</p>
+<h3>Para los paquetes que solo existen en EPEL (decisión de esta etapa — mi llamada)</h3>
+<p>Copiar/reempaquetar los RPMs de <em>runtime</em> necesarios (no los <code>-devel</code>, que son solo de build) dentro del repo propio de Cutefish-EL que viaja embebido en la ISO, en vez de declarar EPEL como repo activo en el sistema instalado. Así la instalación y el sistema resultante no dependen de red ni de habilitar EPEL. Si más adelante se decide soportar actualizaciones de esos paquetes vía EPEL real, es un cambio de configuración, no de arquitectura.</p>
+<h2>Lo que decide el documento vs. lo que queda al que lo construya</h2>
+<p>Decidido aquí (no se vuelve a preguntar):</p>
+<ul>
+<li>Base Rocky 10.3 x86_64, arranque desde <code>minimal.iso</code> remasterizado.</li>
+<li>Alcance de paquetes Cutefish: los 7 componentes requeridos + <code>settings</code> y <code>xdg-desktop-portal-cutefish</code> (verificados por build real, no solo asumidos). <code>terminal</code> queda condicionado a una verificación de build aparte (por el toolchain Zig) antes de decidir si entra en el primer corte.</li>
+<li>Gestor de sesión/login: SDDM para el primer corte; <code>cutefish-dm</code> queda como mejora futura.</li>
+<li>EPEL solo como fuente de build; los runtimes necesarios se reempaquetan en el repo propio, firmado con clave GPG propia del proyecto.</li>
+<li>Iconos/GTK: MacTahoe como predeterminado vía los mecanismos nativos de Cutefish (licencias MIT/GPL-3.0 verificadas, redistribuibles); "Cutefish" (iconos) queda disponible como alternativa, no se borra.</li>
+</ul>
+<p>Queda a quien lo construya (se decide durante la implementación, sin volver a esta conversación):</p>
+<ul>
+<li>Estructura exacta de los <code>.spec</code> por componente (convenciones de nombrado, versión, release).</li>
+<li>Verificar si <code>terminal</code> compila (Zig 0.17.1 + libghostty-vt) y decidir si entra en el primer corte.</li>
+<li>Cómo traducir la paleta de MacTahoe a los <code>ColorId</code>/<code>accentColor</code> del shell nativo (requiere leer <code>theme.h</code> y los valores de color reales de MacTahoe con más detalle).</li>
+<li>Enumeración exacta de paquetes de impresión más allá de <code>cups</code>/<code>hplip</code> (p. ej. <code>cups-filters</code>, <code>ghostscript</code>, herramientas de configuración).</li>
+<li>Branding mínimo de identidad de distro (nombre en <code>os-release</code>, título de GRUB) — sin logo/colores propios definidos todavía.</li>
+<li>Verificar que el remaster con <code>xorriso</code> no rompa la cadena de Secure Boot (shim/grub firmados, catálogo El Torito) que trae <code>minimal.iso</code>; si se rompe y no se puede preservar fácilmente, documentar "deshabilitar Secure Boot" como paso de instalación en vez de bloquear el primer corte por esto.</li>
+</ul>
+</body>
+</html>

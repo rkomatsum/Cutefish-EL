@@ -1,0 +1,9 @@
+# Clave GPG privada del repo Cutefish-EL (Task 14 del plan de empaquetado) — nunca se commitea
+build/gpg/private/
+
+# RPMs/repo construidos — artefactos binarios, se regeneran con los scripts
+build/repo-staging/
+build/sources-cache/
+
+# Workspace de Subagent-Driven Development (ledger, briefs, reportes) — scratch por plan
+.superpowers/

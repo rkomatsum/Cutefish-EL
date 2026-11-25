@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Estado del proyecto Cutefish-EL</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1c1c1e; --muted: #6e6e73; --accent: #0a84ff;
+    --code-bg: #f2f2f7; --border: #e5e5ea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1e; --fg: #f2f2f7; --muted: #a1a1a6; --accent: #409cff;
+      --code-bg: #2c2c2e; --border: #3a3a3c; }
+  }
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    max-width: 860px; margin: 0 auto; padding: 24px 16px 64px;
+    line-height: 1.55;
+  }
+  h1 { font-size: 1.8rem; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+  h2 { font-size: 1.35rem; margin-top: 2.2em; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  h3 { font-size: 1.08rem; margin-top: 1.6em; color: var(--accent); }
+  code { background: var(--code-bg); padding: 0.15em 0.4em; border-radius: 6px; font-size: 0.92em; }
+  pre { background: var(--code-bg); padding: 12px 16px; border-radius: 10px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  ul, ol { padding-left: 1.4em; }
+  li { margin: 0.3em 0; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+  a { color: var(--accent); }
+  p { margin: 0.6em 0; }
+</style>
+</head>
+<body>
+<h1>Estado del proyecto Cutefish-EL</h1>
+<p>Registro vivo del proceso de construcción de Cutefish-EL (Rocky Linux 10.3 + escritorio Cutefish + tema/iconos MacTahoe + ES/EN + mínimos de impresión). Se va actualizando a medida que avanza el trabajo.</p>
+<h2>Objetivo</h2>
+<p>Distro instalable en ISO (USB o DVD) basada en Rocky Linux 10.3, con:</p>
+<ul>
+<li>Escritorio Cutefish como entorno por defecto.</li>
+<li>Tema MacTahoe-gtk-theme e iconos MacTahoe-icon-theme, siguiendo las reglas de diseño de Cutefish.</li>
+<li>Interfaz y documentación en español e inglés.</li>
+<li>Paquetes: mínimos de la instalación "Minimal" de Rocky + CUPS + HPLIP + relacionados de impresión. Sin paquetes de más.</li>
+<li>Sin número de versión por ahora (si lo hubiera, sería 1.0).</li>
+</ul>
+<p>Fuentes originales: <code>Build-Cutefish-EL.md</code> (enlaces a Rocky 10.3, docs de building/translating/design-rules de Cutefish, y los repos MacTahoe-gtk-theme / MacTahoe-icon-theme).</p>
+<h2>Decisión de enfoque (2026-11-24/25)</h2>
+<p>Tras la investigación inicial se plantearon dos caminos:</p>
+<ul>
+<li><strong>A — Spike primero</strong> (elegido por el usuario): antes de montar specs RPM, repo propio y pipeline de ISO, comprobar en un contenedor Rocky Linux 10 limpio si Cutefish (ahora un compositor Wayland propio en C++20, no el Cutefish OS clásico de Qt Widgets) siquiera compila contra las librerías que trae EL10.</li>
+<li>B — ir directo al pipeline completo de empaquetado/ISO. Descartado por mayor riesgo de descubrir tarde un bloqueo de base.</li>
+</ul>
+<h2>Hallazgos clave de la investigación</h2>
+<ol>
+<li><strong>Cutefish ya no es Qt Widgets/QML "clásico".</strong> Es un compositor Wayland propio (<code>cutefish-toolkit</code>, <code>cutefish-framework</code>, <code>cutefish-core</code>, <code>cutefish-compositor</code>, <code>filemanager</code>, <code>icons</code>, <code>wallpapers</code> como componentes requeridos; <code>settings</code>, <code>terminal</code>, <code>xdg-desktop-portal-cutefish</code> recomendados). Usa su propio toolkit UI con Skia (compilado como parte del build, revisión fijada) y PDFium (idem). Qt6 solo para un componente opcional (<code>qt-plugins</code>). Requiere Wayland 1.23+, wayland-protocols 1.39+, PipeWire 0.3.65+, systemd, C++20, CMake 3.22+.</li>
+<li><strong>Solo documentado y probado oficialmente en Debian 13.</strong> No hay specs RPM, ni mención de soporte RHEL/CentOS/Rocky. Fedora aparece solo de paso.</li>
+<li><strong>MacTahoe-gtk-theme es GNOME/GTK puro</strong> (sin variante Qt/Kvantum, sin mención de KDE/Cutefish). El shell de Cutefish no usa GTK ni Qt Widgets, sino su propio sistema de <code>ColorId</code> (ver <code>docs/design-rules</code>), así que el tema GTK solo cubrirá apps GTK que corran encima; para que el propio shell de Cutefish "se vea Tahoe" habrá que traducir la paleta a un tema de <code>ColorId</code> propio.</li>
+<li><strong>MacTahoe-icon-theme</strong>: instalador fuente (<code>install.sh</code>) que por defecto instala en rutas de usuario (<code>~/.local/share/icons</code>); no confirma en su README seguir el spec freedesktop/XDG. Falta revisar si el paquete <code>icons</code> propio de Cutefish admite sustituirse por este.</li>
+<li><strong>Rocky 10.3 ISOs oficiales</strong> (<code>download.rockylinux.org/pub/rocky/10.3/isos/x86_64/</code>): <code>boot.iso</code> (~956 MB), <code>minimal.iso</code> (~1.59 GB), <code>dvd1.iso</code> (~10.8 GB — no entra en un DVD de capa simple de 4.7 GB). Para que el resultado sea grabable en DVD normal, conviene partir de <strong>minimal.iso</strong> y mantener el conjunto de paquetes reducido (coincide con el pedido original).</li>
+<li>Entorno de build local del usuario: Debian 13 (trixie) — coincide con el único target oficial de Cutefish, pero el target final (Rocky 10, familia RPM) es distinto, así que el build de los componentes Cutefish para Rocky debe hacerse dentro de un contenedor/chroot Rocky 10, no nativamente en el host.</li>
+</ul>
+<h2>Spike: entorno</h2>
+<ul>
+<li>Podman instalado por el usuario (<code>apt install podman</code>, 5.4.2) en su Debian 13.</li>
+<li>Imagen <code>docker.io/library/rockylinux:10</code> → confirma <code>Rocky Linux 10.3 (Red Quartz)</code>, <code>PLATFORM_ID="platform:el10"</code>.</li>
+<li>Contenedor persistente <code>cutefish-spike</code> (no <code>--rm</code>), con repos habilitados: <code>baseos</code>, <code>appstream</code>, <code>crb</code> (<code>dnf config-manager --set-enabled crb</code>), <code>extras</code>, y <strong><code>epel</code></strong> (<code>epel-release</code>).</li>
+<li>Toolchain base: gcc/g++ 14.4.1, clang 22.1.8 (requiere instalar el paquete <code>clang</code> explícitamente; trae como dependencia <code>gcc-toolset-15</code>), cmake 3.31.8, ninja-build 1.11.1 (provee los binarios <code>/usr/bin/ninja</code> y <code>/usr/bin/ninja-build</code>; el build de Cutefish busca el nombre <code>ninja</code>, que sí está presente).</li>
+</ul>
+<h2>Mapeo de dependencias Cutefish → paquetes Rocky 10 / EPEL / CRB</h2>
+<p>Confirmado por <code>pkg_check_modules</code>/<code>find_package</code> reales en los repos clonados (no solo por la lista "Debian" de la doc de building):</p>
+<h3>cutefish-toolkit</h3>
+<p>Todas resueltas con: <code>wayland-devel</code>, <code>wayland-protocols-devel</code>, <code>mesa-libEGL-devel</code>, <code>mesa-libGLES-devel</code>, <code>fontconfig-devel</code>, <code>libxkbcommon-devel</code>, <code>systemd-devel</code>, <code>libicu-devel</code>, <code>libpng-devel</code>, <code>libwebp-devel</code>, <code>libtiff-devel</code>, <code>libheif-devel</code>, <code>libjxl-devel</code>, <code>freetype-devel</code>, <code>harfbuzz-devel</code>, <code>libjpeg-turbo-devel</code>, <code>zlib-ng-compat-devel</code>, <code>expat-devel</code>. Todas en BaseOS/AppStream/CRB salvo <code>libheif-devel</code>/<code>libjxl-devel</code> que vienen de <strong>EPEL</strong>.</p>
+<ul>
+<li>Build real requiere además: <code>clang</code>/<code>clang++</code> explícitos (para compilar Skia), <code>ninja-build</code>, <code>python3</code>, <code>git</code>.</li>
+<li><code>scripts/fetch-skia.sh</code> descarga Skia (rama <code>chrome/m156</code>, revisión fijada) — <strong>funcionó sin problemas</strong> desde el contenedor (red abierta).</li>
+<li>CMake configure completo: <strong>OK</strong>, sin ningún <code>REQUIRED</code> sin resolver.</li>
+<li>Compilación (<code>cmake --build</code>): en curso al momento de este registro (ver "Estado actual").</li>
+</ul>
+<h3>cutefish-framework</h3>
+<ul>
+<li><code>clients/audio</code>: <code>libpipewire-0.3&gt;=0.3.65</code> y <code>libspa-0.2</code> → paquete <code>pipewire-devel</code> (1.4.11, sobra margen).</li>
+<li><code>pdf</code> (usa PDFium, <code>scripts/fetch-pdfium.sh</code>): <code>fontconfig</code>, <code>freetype2</code>, <code>harfbuzz-subset</code>, <code>lcms2</code>, <code>libopenjp2</code>, <code>libjpeg</code>, <code>zlib</code>, <code>icu-uc</code>, <code>libhwy</code>, <code>absl_flat_hash_set/inlined_vector/cleanup</code> → paquetes <code>lcms2-devel</code> (AppStream), <code>openjpeg2-devel</code> (CRB), <code>highway-devel</code> (<strong>EPEL</strong>, ojo: no confundir con <code>highway-doc</code>, que no trae las cabeceras), <code>abseil-cpp-devel</code> (<strong>EPEL</strong>).</li>
+<li><code>files</code>: <code>icu-uc</code>, <code>libpng</code> → ya cubiertos.</li>
+<li>No se encontró ninguna dependencia de <code>libavcodec</code>/ffmpeg en este repo (a pesar de que la lista "Debian" de la doc de building la mencionaba) — puede ser de otro componente aún no revisado (video-player, preview, etc., ambos opcionales). <strong>Dato importante</strong>: si hiciera falta, Rocky Linux <strong>no</strong> trae <code>ffmpeg</code>/<code>libavcodec-devel</code> propios (por temas de patentes), pero <strong>EPEL sí ofrece <code>ffmpeg-free-devel</code> / <code>libavcodec-free-devel</code></strong> (compilación libre de códecs patentados), que expone <code>libavcodec.so</code> y debería resolver el <code>pkg_check_modules</code> igual.</li>
+</ul>
+<h3>cutefish-compositor</h3>
+<p>Resuelto con: <code>libseat-devel</code> (EPEL), <code>libdrm-devel</code> (AppStream), <code>mesa-libgbm-devel</code>, <code>libinput-devel</code> (CRB), <code>libudev-devel</code>, <code>pam-devel</code>, <code>libxcb-devel</code> (provee también <code>xcb-composite</code>, <code>xcb-xfixes</code>, <code>xcb-shape</code>, <code>xcb-sync</code> vía pkgconfig), más lo ya instalado de toolkit (harfbuzz, freetype, fontconfig, icu, wayland-server, egl, glesv2, xkbcommon, wayland-protocols). Depende también de <code>CutefishClients</code> (target de <code>cutefish-framework</code>, componente <code>accounts</code>) — pendiente de build conjunto para confirmar.</p>
+<h3>filemanager</h3>
+<p>Resuelto con: <code>libicu-devel</code>, <code>fuse3-devel</code> (CRB), <code>libssh-devel</code>, <code>libsmbclient-devel</code> (CRB, pkgconfig name <code>smbclient</code>), <code>libmtp-devel</code>, <code>libudev-devel</code>, <code>zlib-devel</code>/<code>libbz2-devel</code>, <code>xz-devel</code> (liblzma), <code>libzip-devel</code>, <code>libarchive-devel</code>. Único caso especial: <code>lzfse</code> (compresión de formatos Apple) — <strong>no está en Rocky base, pero sí en EPEL</strong> (<code>lzfse-devel</code>).</p>
+<h3>Repos de Rocky necesarios en total</h3>
+<p><code>baseos</code> + <code>appstream</code> + <code>crb</code> (ya en Rocky, solo hay que habilitar CRB) + <strong><code>epel</code></strong> (externo, necesario para: <code>ffmpeg-free-devel</code>, <code>highway-devel</code>, <code>abseil-cpp-devel</code>, <code>libheif-devel</code>, <code>libjxl-devel</code>, <code>libseat-devel</code>, <code>lzfse-devel</code>). Importante para el diseño final: la ISO deberá traer EPEL embebido o sus paquetes ya compilados en el repo propio, porque un usuario que instale desde USB/DVD sin red no tendrá acceso a EPEL.</p>
+<h2>Estado actual (última actualización: ver fecha de este archivo)</h2>
+<ul>
+<li>Contenedor <code>cutefish-spike</code> activo con <code>cutefish-toolkit</code>, <code>cutefish-framework</code>, <code>cutefish-core</code>, <code>cutefish-compositor</code>, <code>filemanager</code>, <code>icons</code>, <code>wallpapers</code> clonados en <code>/root/</code>.</li>
+<li><strong><code>cutefish-toolkit</code>: compiló e instaló con éxito</strong> (incluye compilar Skia desde cero). Instala también catálogos de traducción (<code>es.mo</code> entre ellos).</li>
+<li><strong><code>cutefish-framework</code>: CMake configure OK</strong> (incluye PDFium ya descargado con <code>fetch-pdfium.sh</code>, también sin problemas). Compilación en curso.</li>
+<li><code>icons</code>: tiene un <code>index.theme</code> real, estándar freedesktop (<code>Inherits=hicolor,breeze</code>, categorías actions/apps/devices/emblems/mimetypes/places/status en varios tamaños y variantes <code>@2x</code>/<code>@3x</code>/<code>symbolic</code>). Buena señal: el tema de iconos de Cutefish no es un esquema propietario, así que un reemplazo tipo MacTahoe-icon-theme (si también sigue el spec) es viable en principio.</li>
+<li>Se encontró un subsistema de apariencia propio en <code>cutefish-core</code>: <code>cutefish-services/appearance/thememanager.{h,cpp}</code> y <strong><code>gtksettings.cpp</code></strong> — indica que Cutefish ya tiene un mecanismo para fijar/sincronizar el tema GTK de las apps GTK que corran encima, y un <code>theme.h</code>/<code>icon_loader.cpp</code> en el toolkit para la carga de iconos. Falta leer estos archivos a fondo para confirmar cómo se selecciona el tema (archivo de config, variable de entorno, D-Bus) y si acepta un tema de iconos de terceros sin tocar código.</li>
+<li><strong>Localizado el uso de <code>libavcodec</code></strong>: es <code>cutefish-core/screenrecorder</code> (grabador de pantalla), que pide <code>libavcodec;libavformat;libavutil;libswscale</code> + <code>libva</code> + <code>libdrm</code>. Confirmado que <code>ffmpeg-free-devel</code> (EPEL) expone esos cuatro módulos pkgconfig <strong>con los nombres exactos que Cutefish espera</strong> (<code>libavcodec</code>, <code>libavformat</code>, <code>libavutil</code>, <code>libswscale</code> — no hace falta ningún alias ni parche). <code>libva-devel</code> y <code>libdrm-devel</code> (ambos en Rocky base) completan la dependencia.</li>
+<li><strong><code>cutefish-core</code>: compiló e instaló con éxito</strong> (instala además <code>/usr/share/wayland-sessions/cutefish-wayland.desktop</code>, listo para que un display/login manager lo detecte como sesión).</li>
+<li><strong><code>cutefish-compositor</code>: compiló e instaló con éxito</strong> (el compositor Wayland en sí — el componente más crítico de todos junto al toolkit). Instala también <code>cutefish-screenshot.desktop</code>.</li>
+<li><strong><code>filemanager</code>: compiló e instaló con éxito.</strong></li>
+<li><strong><code>icons</code> y <code>wallpapers</code>: instalados sin problema</strong> (son solo datos — SVG con <code>index.theme</code> real, y JPG de fondos/avatares — no requieren compilación).</li>
+<li>Con esto, <strong>los 7 componentes requeridos por la doc de building (toolkit, framework, core, compositor, filemanager, icons, wallpapers) compilan e instalan en Rocky Linux 10 sin ningún parche al código fuente</strong>, solo añadiendo paquetes de BaseOS/AppStream/CRB + EPEL.</li>
+<li><strong><code>settings</code> y <code>xdg-desktop-portal-cutefish</code>: verificados también por build real</strong> (tras la revisión del documento de diseño) — ambos compilaron con <code>exit 0</code> sin ninguna dependencia nueva (<code>libsystemd</code>, <code>libpipewire-0.3</code>, <code>wayland-client</code>, <code>gbm</code>, <code>libdrm</code>, <code>wayland-protocols</code>, todas ya cubiertas). Quedan confirmados para el primer corte.</li>
+<li>Pendiente (para una siguiente fase, no bloquea la conclusión del spike): <code>terminal</code> (necesita Zig 0.17.1 + libghostty-vt, no probado aún).</li>
+<li><strong>Confirmado: Cutefish tiene un servicio D-Bus de apariencia propio</strong> (<code>org.cutefish.Services.Appearance</code>, implementado en <code>cutefish-core/cutefish-services/appearance/thememanager.{h,cpp}</code>) con API para: <code>iconTheme()</code>/<code>setIconTheme()</code>, <code>cursorTheme()</code>/<code>setCursorTheme()</code>, <code>accentColor()</code>/<code>setAccentColor()</code>, <code>darkMode</code>/<code>darkModeSchedule</code>, <code>wallpaper()</code>, tipografías del sistema, y <strong><code>updateGtk3Config()</code></strong> (escribe la config GTK3 para que las apps GTK sigan el tema/ajustes elegidos). Esto confirma que:</li>
+<li>El tema de iconos <strong>sí es sustituible sin tocar código</strong>: basta instalar el paquete de iconos (p. ej. MacTahoe-icon-theme) en <code>/usr/share/icons</code> y apuntar <code>setIconTheme()</code>/el valor por defecto a su nombre.</li>
+<li>La sincronización con GTK (para que apps GTK usen MacTahoe-gtk-theme) <strong>ya es una función nativa</strong> de Cutefish, no hay que inventarla.</li>
+<li>Para el "look Tahoe" del propio shell de Cutefish (no GTK), el camino natural es <code>accentColor</code> + <code>darkMode</code> + la paleta de <code>ColorId</code> (ver design-rules) en vez de intentar portar el tema GTK al shell.</li>
+</ul>
+<h2>Conclusión del spike (cierre)</h2>
+<p><strong>Viable.</strong> Los 7 componentes requeridos de Cutefish compilan e instalan en Rocky Linux 10.3 sin tocar una línea de código fuente, usando únicamente repos BaseOS/AppStream/CRB (ya en Rocky) + EPEL (externo, pero oficial del ecosistema RHEL/Rocky). El único repo adicional necesario es EPEL, y la única pieza no estándar de Rocky que se resuelve ahí es el paquete <code>ffmpeg-free-devel</code>/<code>libavcodec-free-devel</code> (build libre de patentes de FFmpeg) para el grabador de pantalla de <code>cutefish-core</code>.</p>
+<p>Esto cambia el riesgo del proyecto: ya no es "¿compila Cutefish en EL10?" sino trabajo de ingeniería conocido (escribir specs RPM, repo propio, kickstart, pipeline de ISO).</p>
+<p>Lista completa de paquetes Rocky10+EPEL+CRB+AppStream usados en el spike (para armar luego los <code>BuildRequires</code> de los <code>.spec</code>):</p>
+<pre><code>
+# Toolchain
+clang clang++ gcc gcc-c++ cmake ninja-build python3 git pkgconf-pkg-config gettext minisign
+
+# cutefish-toolkit
+wayland-devel wayland-protocols-devel mesa-libEGL-devel mesa-libGLES-devel
+fontconfig-devel libxkbcommon-devel systemd-devel libicu-devel libpng-devel
+libwebp-devel libtiff-devel libheif-devel(EPEL) libjxl-devel(EPEL)
+freetype-devel harfbuzz-devel libjpeg-turbo-devel zlib-ng-compat-devel expat-devel
+
+# cutefish-framework
+pipewire-devel lcms2-devel openjpeg2-devel highway-devel(EPEL) abseil-cpp-devel(EPEL)
+
+# cutefish-core
+libva-devel libdrm-devel ffmpeg-free-devel(EPEL) [provee libavcodec/libavformat/libavutil/libswscale]
+
+# cutefish-compositor
+libseat-devel(EPEL) mesa-libgbm-devel libinput-devel libudev-devel pam-devel
+libxcb-devel xcb-util-devel
+
+# filemanager
+fuse3-devel libssh-devel libsmbclient-devel libmtp-devel libzip-devel
+libarchive-devel lzfse-devel(EPEL) xz-devel
+</code></pre>
+<h2>Próximos pasos</h2>
+<ol>
+<li>~~Spike de compilación~~ — hecho, viable.</li>
+<li>~~Escribir el documento de diseño~~ — hecho: <code>Diseno-Cutefish-EL.md</code>, ya con revisión de un subagente "builder check" y las 5 preguntas que planteó resueltas (login manager → SDDM, licencias MacTahoe → MIT/GPL-3.0 redistribuibles, <code>settings</code>/<code>xdg-desktop-portal-cutefish</code> → verificados por build real, firma del repo propio, verificación de Secure Boot movida a tarea de implementación).</li>
+<li>Pendiente de aprobación del usuario sobre <code>Diseno-Cutefish-EL.md</code> antes de pasar a la fase de plan de construcción (<code>superpowers:writing-plans</code>).</li>
+<li>Evaluar si <code>terminal</code> (necesita Zig 0.17.1 pinneado + libghostty-vt) entra en el primer corte o se pospone — única pieza del lado Cutefish aún sin verificar.</li>
+<li>Mantener este archivo actualizado en cada sesión de trabajo.</li>
+</ol>
+</body>
+</html>

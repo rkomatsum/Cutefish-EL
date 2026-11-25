@@ -1,0 +1,5 @@
+/usr/libexec/xdg-desktop-portal-cutefish
+/usr/share/xdg-desktop-portal/portals/cutefish.portal
+/usr/share/xdg-desktop-portal/cutefish-portals.conf
+/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.cutefish.service
+/usr/lib/systemd/user/xdg-desktop-portal-cutefish.service
