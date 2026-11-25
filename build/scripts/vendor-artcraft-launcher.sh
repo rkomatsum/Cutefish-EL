@@ -14,7 +14,12 @@
 # The companion detached-signature file (artcraft-launcher-...rpm.asc) is
 # also downloaded, for provenance only -- this script does not verify it
 # against any public key. It is stashed under build/provenance/ for a
-# future task to use if that verification is ever added.
+# future task to use if that verification is ever added, and IS committed
+# to git. Re-running this script re-downloads it every time, but only
+# overwrites the committed copy if the freshly-downloaded bytes actually
+# differ (final-review fix, Minor finding) -- otherwise a re-run would
+# dirty git status on every invocation even though the pinned release
+# asset at a pinned URL never changes.
 #
 # This script HARD-FAILS (non-zero exit, no silent fallback) if:
 #   - either download fails or returns a non-2xx/non-200 result
@@ -99,8 +104,20 @@ if ! curl -fL --retry 3 --retry-delay 2 -o "${SIG_DEST}.partial" "${SIG_URL}"; t
     rm -f "${SIG_DEST}.partial"
     exit 1
 fi
-mv "${SIG_DEST}.partial" "${SIG_DEST}"
-echo "    saved to: ${SIG_DEST}"
+# Final-review fix, finding (Minor): ${SIG_DEST} is committed to git, but
+# this script used to unconditionally overwrite it on every run, even when
+# the freshly-downloaded bytes are identical to the committed copy -- the
+# pinned release/asset at a pinned URL does not change, so a real diff
+# here would itself be a signal worth seeing, not noise to generate on
+# every run. Only replace the committed file if the content actually
+# differs; otherwise leave the working tree (and git status) untouched.
+if [[ -f "${SIG_DEST}" ]] && cmp -s "${SIG_DEST}.partial" "${SIG_DEST}"; then
+    rm -f "${SIG_DEST}.partial"
+    echo "    unchanged (matches the already-committed copy): ${SIG_DEST}"
+else
+    mv "${SIG_DEST}.partial" "${SIG_DEST}"
+    echo "    saved to: ${SIG_DEST}"
+fi
 
 echo "==> Done."
 echo "==> Staged RPM:       ${RPM_DEST}"
