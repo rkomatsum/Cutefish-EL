@@ -57,8 +57,35 @@ podman run --rm \
     bash -euc '
         set -euo pipefail
 
+        DNF_STDERR_LOG="/work/manifests/epel-vendor.dnf-stderr.log"
+        : > "${DNF_STDERR_LOG}"
+
+        # dnf repoquery can exit 0 while still printing warnings for
+        # requires/packages it could not fully resolve. That would not trip
+        # `set -e` -- it would just silently shrink the result it printed on
+        # stdout. Every stderr from a load-bearing repoquery call is
+        # captured (never discarded to /dev/null), appended to a durable log
+        # under build/manifests/, and scanned for known failure signatures.
+        # Any hit is a hard script failure, not a silently shorter list.
+        check_dnf_stderr() {
+            local errfile="$1" ctx="$2"
+            if [[ -s "${errfile}" ]]; then
+                {
+                    echo "----- dnf stderr: ${ctx} -----"
+                    cat "${errfile}"
+                } >> "${DNF_STDERR_LOG}"
+            fi
+            if grep -qiE "error:|unable to resolve|no matches found|failed to synchronize|cannot find|no such file" "${errfile}"; then
+                echo "FATAL: dnf repoquery reported a failure (${ctx}); full stderr below and in ${DNF_STDERR_LOG}" >&2
+                cat "${errfile}" >&2
+                exit 1
+            fi
+        }
+
         echo "==> Building name -> reponame map for all enabled repos" >&2
-        dnf repoquery --qf "%{name} %{reponame}" "*" 2>/dev/null | sort -u > /tmp/name-repo-map.txt
+        dnf repoquery --qf "%{name} %{reponame}" "*" >/tmp/name-repo-map.raw 2>/tmp/universe-map.stderr
+        check_dnf_stderr /tmp/universe-map.stderr "universe name->repo map"
+        sort -u /tmp/name-repo-map.raw > /tmp/name-repo-map.txt
         echo "    ($(wc -l < /tmp/name-repo-map.txt) name/repo pairs)" >&2
 
         # True iff every repo that owns package name $1 is "epel" (i.e. the
@@ -85,7 +112,9 @@ podman run --rm \
             [[ -n "${visited[$pkg]:-}" ]] && continue
             visited[$pkg]=1
             echo "==> Resolving requires of: ${pkg}" >&2
-            reqs="$(dnf repoquery --requires --resolve --qf "%{name}" "${pkg}" 2>/dev/null | sort -u)"
+            dnf repoquery --requires --resolve --qf "%{name}" "${pkg}" >/tmp/reqs.raw 2>/tmp/reqs.stderr
+            check_dnf_stderr /tmp/reqs.stderr "requires of ${pkg}"
+            reqs="$(sort -u /tmp/reqs.raw)"
             for r in ${reqs}; do
                 [[ -n "${in_closure[$r]:-}" ]] && continue
                 if is_epel_only "${r}"; then
@@ -116,6 +145,30 @@ podman run --rm \
                 mv -v "${f}" /work/repo-staging/x86_64/
             fi
         done
+
+        # `dnf download --resolve` is trusted to abort via `set -e` on a hard
+        # failure, but it can still finish with exit 0 while quietly skipping
+        # a name it could not actually produce an RPM for. Enforce, inside
+        # the script itself rather than as an after-the-fact manual check,
+        # that every single resolved closure name has a downloaded RPM on
+        # disk under x86_64/ or noarch/.
+        echo "==> Verifying every resolved package name produced a downloaded RPM" >&2
+        downloaded_names="$(for f in /work/repo-staging/x86_64/*.rpm /work/repo-staging/noarch/*.rpm; do
+            [[ -e "${f}" ]] || continue
+            rpm -qp --qf "%{name}\n" "${f}"
+        done | sort -u)"
+        missing=()
+        for name in "${closure_names[@]}"; do
+            if ! grep -qxF "${name}" <<<"${downloaded_names}"; then
+                missing+=( "${name}" )
+            fi
+        done
+        if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "FATAL: ${#missing[@]} resolved package name(s) have no downloaded RPM under /work/repo-staging/{x86_64,noarch}/:" >&2
+            printf "    %s\n" "${missing[@]}" >&2
+            exit 1
+        fi
+        echo "    OK: all ${#closure_names[@]} resolved names have a downloaded RPM on disk" >&2
     '
 
 echo "==> Done."

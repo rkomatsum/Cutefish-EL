@@ -5,5 +5,8 @@ build/gpg/private/
 build/repo-staging/
 build/sources-cache/
 
+# Log de stderr de dnf repoquery de vendor-epel-runtime.sh — se regenera en cada corrida
+build/manifests/epel-vendor.dnf-stderr.log
+
 # Workspace de Subagent-Driven Development (ledger, briefs, reportes) — scratch por plan
 .superpowers/
