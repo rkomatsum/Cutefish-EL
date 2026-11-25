@@ -44,6 +44,14 @@ BuildRequires:  ninja-build
 BuildRequires:  python3
 BuildRequires:  git
 
+# cutefish-toolkit dlopen()s libjxl at runtime (upstream src/ui/jxl_library.cpp)
+# rather than linking it directly, so RPM's automatic dependency generator
+# (which only scans ELF NEEDED entries) never picks it up. Without this
+# explicit Requires, a session can install cleanly and still fail to start
+# whenever JPEG XL decoding is touched, on a system that never separately
+# pulled in libjxl.
+Requires:       libjxl%{?_isa}
+
 %description
 Cutefish UI toolkit: the Skia-backed UI library and base/support library
 shared by every Cutefish desktop component.

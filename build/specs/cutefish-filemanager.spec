@@ -64,6 +64,12 @@ BuildRequires:  libzip-devel
 BuildRequires:  libarchive-devel
 BuildRequires:  lzfse-devel
 BuildRequires:  xz-devel
+# Upstream's CMakeLists.txt does find_package(BZip2 REQUIRED) and links
+# BZip2::BZip2 (archive handling). Only built before without this because
+# the build image happened to already have bzip2-devel installed
+# transitively; declare it explicitly so the real BuildRequires list
+# doesn't depend on that accident.
+BuildRequires:  bzip2-devel
 
 # Links against cutefish-toolkit's libraries at runtime (same rationale
 # as cutefish-framework.spec/cutefish-core.spec/cutefish-compositor.spec)

@@ -79,6 +79,11 @@ BuildRequires:  xcb-util-devel
 # REQUIRED) discovered above.
 Requires:       cutefish-toolkit%{?_isa}
 Requires:       cutefish-framework%{?_isa}
+# cutefish-compositor launches /usr/bin/Xwayland directly (XWayland bridge),
+# but nothing in this package links against it, so no auto-generated
+# Requires covers it. Without xorg-x11-server-Xwayland installed, XWayland
+# app support silently fails at runtime.
+Requires:       xorg-x11-server-Xwayland
 
 %description
 Cutefish compositor: the Wayland compositor/shell itself

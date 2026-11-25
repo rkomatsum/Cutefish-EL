@@ -88,6 +88,14 @@ BuildRequires:  pipewire-devel
 # cutefish-framework-devel above.
 Requires:       cutefish-toolkit%{?_isa}
 Requires:       cutefish-framework%{?_isa}
+# cutefish-session hard-codes the path /usr/bin/cutefish-compositor (it execs
+# the compositor directly, not via any resolvable find_package/soname
+# dependency) and cutefish-services starts cutefish-filemanager as the
+# desktop shell. Neither is covered by the auto-generated Requires, so both
+# must be declared explicitly or a session can install and still fail to
+# start.
+Requires:       cutefish-compositor
+Requires:       cutefish-filemanager
 
 %description
 Cutefish core: the session/compositor-launch binaries
