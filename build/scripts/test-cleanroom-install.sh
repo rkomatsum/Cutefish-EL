@@ -55,6 +55,14 @@ PACKAGES=(
     cutefish-wallpapers
     mactahoe-gtk-theme
     mactahoe-icon-theme
+    sddm
+    cutefish-el-defaults
+    artcraft-launcher
+    firefox
+    cups
+    cups-filters
+    ghostscript
+    hplip
 )
 
 cleanup() {
