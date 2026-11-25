@@ -30,7 +30,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_STAGING="${BUILD_DIR}/repo-staging/x86_64"
 PROVENANCE_DIR="${BUILD_DIR}/provenance"
-mkdir -p "${REPO_STAGING}" "${PROVENANCE_DIR}"
+MANIFEST_DIR="${BUILD_DIR}/manifests"
+mkdir -p "${REPO_STAGING}" "${PROVENANCE_DIR}" "${MANIFEST_DIR}"
+NVRA_STDERR_LOG="${MANIFEST_DIR}/artcraft-launcher.nvra-stderr.log"
 
 VERSION="0.20.1"
 TAG="v${VERSION}"
@@ -74,12 +76,16 @@ fi
 echo "    OK: ${ACTUAL_SHA256}"
 
 echo "==> Deriving canonical NVRA filename from the verified RPM header"
-NVRA="$(podman run --rm -v "${BUILD_DIR}:/work:Z" "${IMAGE}" \
+if ! NVRA="$(podman run --rm -v "${BUILD_DIR}:/work:Z" "${IMAGE}" \
     rpm -qp --qf '%{name}-%{version}-%{release}.%{arch}' \
-    "/work/repo-staging/x86_64/${BASENAME}" 2>/tmp/nvra.stderr)"
+    "/work/repo-staging/x86_64/${BASENAME}" 2>"${NVRA_STDERR_LOG}")"; then
+    echo "FATAL: podman run failed while querying NVRA from the RPM header; stderr below and in ${NVRA_STDERR_LOG}:" >&2
+    cat "${NVRA_STDERR_LOG}" >&2
+    exit 1
+fi
 if [[ -z "${NVRA}" ]]; then
     echo "FATAL: could not read NVRA from downloaded RPM header; rpm -qp output:" >&2
-    cat /tmp/nvra.stderr >&2
+    cat "${NVRA_STDERR_LOG}" >&2
     exit 1
 fi
 RPM_DEST="${REPO_STAGING}/${NVRA}.rpm"
