@@ -73,7 +73,7 @@ Expected: both print a version string, exit 0.
 
 - [ ] **Step 3: Write `build/scripts/build-rpm.sh`**
 
-Bash script: takes one argument (a `.spec` path relative to `build/specs/`). Sets up `~/rpmbuild/{SOURCES,SPECS,RPMS,SRPMS,BUILD}` inside a container started from `cutefish-el-rpmbuild` with `build/` bind-mounted at `/work`, downloads/stages the spec's `Source0` if not already cached under `build/sources-cache/`, runs `rpmbuild -ba --define "_topdir /root/rpmbuild" --define "_sourcedir /work/sources-cache" /work/specs/<name>.spec`, then copies everything under `/root/rpmbuild/RPMS/` and `/root/rpmbuild/SRPMS/` out to `build/repo-staging/`.
+Bash script: takes one argument (a `.spec` path relative to `build/specs/`). Sets up `~/rpmbuild/{SOURCES,SPECS,RPMS,SRPMS,BUILD}` inside a container started from `cutefish-el-rpmbuild` with `build/` bind-mounted at `/work`, downloads/stages the spec's `Source0` if not already cached under `build/sources-cache/`. **Before calling `rpmbuild`, runs `dnf -y install $(rpmspec -q --buildrequires /work/specs/<name>.spec | awk '{print $1}')`** inside the same container — this resolves each spec's actual `BuildRequires` from its own text, rather than relying only on the Containerfile's baked-in list (Step 1's list is a cache-warming convenience so this step usually installs nothing new; it is not the only source of build dependencies, precisely so a spec like Task 11/12's, which needs packages Step 1 didn't anticipate, still builds). Then runs `rpmbuild -ba --define "_topdir /root/rpmbuild" --define "_sourcedir /work/sources-cache" /work/specs/<name>.spec`, then copies everything under `/root/rpmbuild/RPMS/` and `/root/rpmbuild/SRPMS/` out to `build/repo-staging/`.
 
 - [ ] **Step 4: Write `build/scripts/verify-rpm-install.sh`**
 
@@ -109,7 +109,7 @@ Header per the Global Constraints versioning convention, `Name: cutefish-toolkit
 `BuildRequires:` the full `cutefish-toolkit` list from `Estado.md` plus `clang clang++ ninja-build python3 git` (needed by `scripts/fetch-skia.sh` and the Skia build itself).
 `%build`: `bash scripts/fetch-skia.sh` (network access — see Global Constraints), then `%cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -G Ninja` / `%cmake_build`.
 `%install`: `%cmake_install`.
-Split into two subpackages: base `cutefish-toolkit` (the two `.so.1*` runtime libraries + `%{_datadir}/locale/*/LC_MESSAGES/cutefish-toolkit.mo`) and `cutefish-toolkit-devel` (`%{_includedir}/cutefish-toolkit*/`, `%{_libdir}/libcutefish-toolkit*.so` unversioned symlinks, `%{_libdir}/cmake/CutefishToolkit*/`), `Requires: cutefish-toolkit-devel%{?_isa} = %{version}-%{release}` on the base package reversed (devel requires base). Cross-check every path against `build/manifests/cutefish-toolkit.install_manifest.txt` before finalizing — every line in that file must be covered by exactly one `%files` entry across the two subpackages.
+Split into two subpackages: base `cutefish-toolkit` (the two `.so.1*` runtime libraries + `%{_datadir}/locale/*/LC_MESSAGES/cutefish-toolkit.mo`) and `cutefish-toolkit-devel` (`%{_includedir}/cutefish-toolkit*/`, `%{_libdir}/libcutefish-toolkit*.so` unversioned symlinks, `%{_libdir}/cmake/CutefishToolkit*/`). Standard Fedora convention, used consistently by every later task in this plan: the **`-devel` subpackage declares `Requires: cutefish-toolkit%{?_isa} = %{version}-%{release}`** (devel depends on the runtime base package it extends) — never the reverse, which would be backwards and risks a circular dependency once other `-devel` packages reference each other. Cross-check every path against `build/manifests/cutefish-toolkit.install_manifest.txt` before finalizing — every line in that file must be covered by exactly one `%files` entry across the two subpackages.
 
 - [ ] **Step 2: Build it**
 
@@ -236,7 +236,7 @@ git commit -m "package: cutefish-compositor RPM"
 - Reference: `build/manifests/filemanager.install_manifest.txt`
 
 **Interfaces:**
-- Consumes: `cutefish-toolkit-devel` (Task 2), `cutefish-framework` (Task 3, for `CutefishFiles`).
+- Consumes: `cutefish-toolkit-devel` (Task 2), `cutefish-framework-devel` (Task 3, for the `CutefishFiles` cmake package it exports).
 - Produces: `cutefish-filemanager` RPM providing `/usr/bin/cutefish-filemanager`, `/usr/libexec/{cutefish-filemanager-daemon,cutefish-mountd}`, `/usr/share/{applications,dbus-1,locale,polkit-1}/*`.
 
 - [ ] **Step 1: Write `build/specs/cutefish-filemanager.spec`**
