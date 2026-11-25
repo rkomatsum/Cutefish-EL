@@ -83,6 +83,29 @@ podman run --rm \
         rpmdev-setuptree
         mkdir -p "${HOME}/rpmbuild"/{SOURCES,SPECS,RPMS,SRPMS,BUILD}
 
+        # Index any already-built RPMs under build/repo-staging/x86_64 as a
+        # throwaway local dnf repo, so that a spec whose BuildRequires names
+        # an earlier-tasks package (e.g. cutefish-toolkit-devel, built from
+        # this same repo and not published anywhere else) can be resolved by
+        # name below, exactly like any Rocky/EPEL/CRB package. Discovered
+        # necessary while building cutefish-framework.spec (Task 3), the
+        # first spec in this plan whose BuildRequires crosses into another
+        # of our own components rather than only Rocky/EPEL/CRB. createrepo_c
+        # is already baked into the image (Containerfile.rpmbuild) for
+        # exactly this purpose.
+        if compgen -G "/work/repo-staging/x86_64/*.rpm" > /dev/null; then
+            echo "==> Indexing /work/repo-staging/x86_64 as a scratch dnf repo"
+            createrepo_c --quiet /work/repo-staging/x86_64
+            cat > /etc/yum.repos.d/repo-staging.repo <<REPOEOF
+[repo-staging]
+name=Cutefish-EL local build staging (scratch, this build only)
+baseurl=file:///work/repo-staging/x86_64
+enabled=1
+gpgcheck=0
+REPOEOF
+            dnf -y makecache --disablerepo="*" --enablerepo=repo-staging
+        fi
+
         echo "==> Resolving real BuildRequires for ${spec}"
         buildreqs="$(rpmspec -q --buildrequires "${spec}" | awk "{print \$1}")"
         if [[ -n "${buildreqs}" ]]; then
