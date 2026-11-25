@@ -7,15 +7,31 @@
 #
 # Everything runs inside a container from cutefish-el-rpmbuild:latest (has
 # gnupg2; rpm-sign is installed on the fly below since the build image
-# never needed it before now), with build/ bind-mounted at /work, the same
-# convention build-rpm.sh and vendor-epel-runtime.sh use.
+# never needed it before now), with build/ bind-mounted at /work (the same
+# convention build-rpm.sh and vendor-epel-runtime.sh use) and the GPG home
+# directory bind-mounted SEPARATELY at /gpg-home.
+#
+# GPG home directory / private key location (final-review fix, finding I1):
+#   build/ lives inside this project's Nextcloud-synced tree. Earlier
+#   versions of this script defaulted GNUPGHOME to build/gpg/private/,
+#   which put the unencrypted (%no-protection) private signing key inside
+#   an actively-synced cloud folder. The GPG home is now configurable via
+#   the CUTEFISH_EL_GPG_HOME env var, and defaults to a path OUTSIDE any
+#   Nextcloud sync root:
+#     ${XDG_DATA_HOME:-$HOME/.local/share}/cutefish-el/gpg
+#   The key that had been generated under the old build/gpg/private/
+#   location was rotated (deleted and regenerated at the new default
+#   location) as part of this fix -- see the project's fix-wave report for
+#   the date/reason. build/gpg/private/ remains git-ignored as a historical
+#   safeguard, but is no longer used by this script.
 #
 # Steps:
 #   1. Generate a GPG key for "Cutefish-EL Release <noreply@localhost>"
-#      under build/gpg/private/ (used as GNUPGHOME) if one doesn't already
-#      exist there. build/gpg/private/ is git-ignored -- the private key
-#      must NEVER be committed. This step is idempotent: re-running it
-#      reuses the existing key instead of generating a new one.
+#      under CUTEFISH_EL_GPG_HOME (used as GNUPGHOME) if one doesn't
+#      already exist there. This directory must NEVER be committed or
+#      placed under a synced cloud folder. This step is idempotent:
+#      re-running it reuses the existing key instead of generating a new
+#      one.
 #   2. Export the public key to build/gpg/cutefish-el-release.asc (this
 #      IS committed -- Plan 2/3 and any clean-room installer need it to
 #      `rpm --import` before `dnf install` with gpgcheck=1).
@@ -32,9 +48,13 @@
 #      binary RPMs dnf actually installs.
 #   4. `createrepo_c build/repo-staging/` to produce repodata/.
 #   5. Detached-sign repodata/repomd.xml with `gpg --detach-sign --armor`,
-#      producing repodata/repomd.xml.asc, which is what lets
-#      `gpgcheck=1`-enabled dnf trust the repo metadata itself (not just
-#      the individual package signatures).
+#      producing repodata/repomd.xml.asc. Note that `gpgcheck=1` alone only
+#      verifies individual *package* signatures at install time -- it does
+#      NOT verify repo metadata (repodata/repomd.xml and everything it
+#      references: primary.xml, filelists.xml, etc.). Trusting the metadata
+#      itself requires the separate `repo_gpgcheck=1` option in the .repo
+#      file (see build/cutefish-el.repo), which is what makes dnf check this
+#      detached signature before trusting repomd.xml at all.
 #
 # Usage: build/scripts/sign-repo.sh
 # Run from anywhere; paths are resolved relative to this script's location.
@@ -43,28 +63,34 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 GPG_DIR="${BUILD_DIR}/gpg"
-GPG_PRIVATE_DIR="${GPG_DIR}/private"
 REPO_STAGING="${BUILD_DIR}/repo-staging"
 
-mkdir -p "${GPG_PRIVATE_DIR}"
-chmod 700 "${GPG_PRIVATE_DIR}"
+# GPG home directory: configurable, defaults OUTSIDE this (Nextcloud-synced)
+# project tree. See the "GPG home directory / private key location" note
+# above (finding I1).
+GPG_HOME_HOST="${CUTEFISH_EL_GPG_HOME:-${XDG_DATA_HOME:-${HOME}/.local/share}/cutefish-el/gpg}"
+
+mkdir -p "${GPG_HOME_HOST}"
+chmod 700 "${GPG_HOME_HOST}"
 
 IMAGE="cutefish-el-rpmbuild:latest"
 KEY_NAME="Cutefish-EL Release"
 KEY_UID="Cutefish-EL Release <noreply@localhost>"
 
 echo "==> Signing and indexing the Cutefish-EL repo at ${REPO_STAGING}"
+echo "==> Using GPG home: ${GPG_HOME_HOST}"
 
 podman run --rm \
     -v "${BUILD_DIR}:/work:Z" \
-    -e GNUPGHOME=/work/gpg/private \
+    -v "${GPG_HOME_HOST}:/gpg-home:Z" \
+    -e GNUPGHOME=/gpg-home \
     -e KEY_NAME="${KEY_NAME}" \
     -e KEY_UID="${KEY_UID}" \
     "${IMAGE}" \
     bash -euc '
         set -euo pipefail
 
-        echo "==> Ensuring rpm-sign is installed (provides /usr/bin/rpmsign used by rpm --addsign)" >&2
+        echo "==> Ensuring rpm-sign is installed (provides /usr/bin/rpmsign used by rpm --resign)" >&2
         if ! command -v rpmsign >/dev/null 2>&1; then
             dnf -y install rpm-sign
         fi
@@ -96,7 +122,7 @@ EOF
         echo "==> Configuring ~/.rpmmacros for signing" >&2
         cat > ~/.rpmmacros <<EOF
 %_gpg_name ${KEY_NAME}
-%_gpg_path /work/gpg/private
+%_gpg_path ${GNUPGHOME}
 %_signature gpg
 EOF
 
@@ -125,6 +151,9 @@ EOF
         fi
         echo "    OK: all ${#rpms[@]} RPM(s) carry a verifiable signature" >&2
 
+        echo "==> Clearing any stale repodata/ left by build-rpm.sh'"'"'s scratch local-repo indexing (build/repo-staging/x86_64/repodata, created unsigned as a side effect of resolving BuildRequires during earlier task builds), so no leftover scratch index can ever survive into the signed repo" >&2
+        rm -rf /work/repo-staging/x86_64/repodata /work/repo-staging/noarch/repodata
+
         echo "==> Running createrepo_c on /work/repo-staging" >&2
         createrepo_c /work/repo-staging
 
@@ -140,4 +169,4 @@ EOF
     '
 
 echo "==> Done. Public key: ${GPG_DIR}/cutefish-el-release.asc"
-echo "==> Private key kept under: ${GPG_PRIVATE_DIR} (git-ignored, never committed)"
+echo "==> Private key kept under: ${GPG_HOME_HOST} (outside the project tree, never committed)"
