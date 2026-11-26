@@ -19,3 +19,6 @@ build/manifests/appstream-crb-vendor.dnf-stderr.log
 
 # Workspace de Subagent-Driven Development (ledger, briefs, reportes) — scratch por plan
 .superpowers/
+
+# Cuarentena temporal de vendor-appstream-crb-runtime.sh --refresh (cierre anterior apartado durante el recalculo) -- se borra al terminar
+build/.appstream-crb-refresh-prev/

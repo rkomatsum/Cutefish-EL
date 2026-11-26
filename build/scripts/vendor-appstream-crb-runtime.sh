@@ -52,9 +52,21 @@
 #               of a newer version).
 #
 # --refresh algorithm:
-#   1. Build the "local-origin name set": every package name already
-#      physically staged in build/repo-staging/{x86_64,noarch}/ (this
-#      project's own builds + EPEL closure + artcraft-launcher + Chrome).
+#   0. Move the PREVIOUS AppStream/CRB closure out of staging (to
+#      build/.appstream-crb-refresh-prev/): every staged RPM whose NEVRA is
+#      in the current lock-file, plus any other staged RPM sharing a name
+#      with one of those. Without this, a second --refresh would see the
+#      whole previous closure sitting in staging, count it as "already
+#      ours" in step 1, and silently write a truncated lock-file (or hit
+#      the zero-kept FATAL) -- a fresh clone replaying that lock-file would
+#      then vendor only a fraction of the real closure. With it, --refresh
+#      is safe to re-run any number of times with no manual cleanup. If
+#      any later step fails, the previous closure is moved back and the
+#      lock-file is left untouched.
+#   1. Build the "local-origin name set": every package name still
+#      physically staged in build/repo-staging/{x86_64,noarch}/ -- after
+#      step 0 that is only genuinely foreign packages (this project's own
+#      builds + EPEL closure + artcraft-launcher + Chrome).
 #   2. Seeds = the 19 names in cutefish-el-packages.txt + google-chrome-stable.
 #   3. Enable baseos/appstream/crb (already on by default in the image)
 #      plus one throwaway local repo pointing at file:///work/repo-staging
@@ -73,10 +85,16 @@
 #      local-origin set, discard it (already staged, would just
 #      duplicate bytes); otherwise it is a genuine new baseos/appstream/
 #      crb package -- keep it.
-#   6. Write the kept files' NEVRAs, sorted, to the lock-file (overwrite).
+#   6. Compute the kept files' NEVRAs, sorted (the new lock-file contents).
 #   7. Move every kept file into build/repo-staging/{x86_64,noarch}/
 #      sorted by arch.
-#   8. Print the total/discarded/kept counts to stdout.
+#   8. Inverse check ("remove what is no longer needed"): staging must now
+#      hold EXACTLY the foreign RPMs + the new lock-file's RPMs, and no
+#      NEVRA that was in the old lock-file but not the new one may still be
+#      staged (the old closure was moved aside in step 0 and is deleted,
+#      not moved back). Only then is the lock-file overwritten and the
+#      step-0 quarantine directory deleted.
+#   9. Print the total/discarded/kept/dropped/added counts to stdout.
 #
 # Usage:
 #   build/scripts/vendor-appstream-crb-runtime.sh            # pinned replay
@@ -222,7 +240,76 @@ else
                 fi
             }
 
-            echo "==> Step 1/8: building the local-origin name set from already-staged RPMs" >&2
+            LOCK="/work/manifests/appstream-crb-vendor.expected.txt"
+            PREV_DIR="/work/.appstream-crb-refresh-prev"
+            : > /tmp/moved-in.txt
+            refresh_succeeded=0
+
+            # On ANY failure after Step 0 has moved the previous closure out
+            # of staging: take back out whatever this run moved in, and put
+            # the previous closure back, so a failed --refresh leaves
+            # staging exactly matching the (untouched) previous lock-file.
+            restore_previous() {
+                [[ "${refresh_succeeded}" -eq 1 ]] && return 0
+                [[ -d "${PREV_DIR}" ]] || return 0
+                echo "==> --refresh failed: restoring the previous AppStream/CRB closure into staging" >&2
+                while IFS= read -r f; do
+                    [[ -n "${f}" ]] && rm -f "${f}"
+                done < /tmp/moved-in.txt
+                for d in x86_64 noarch; do
+                    for f in "${PREV_DIR}/${d}"/*.rpm; do
+                        mv -f "${f}" "/work/repo-staging/${d}/"
+                    done
+                done
+                rm -rf "${PREV_DIR}"
+            }
+            trap restore_previous EXIT
+
+            # Step 0 (final-review fix for the self-truncation bug): before
+            # building the local-origin name set, move every RPM that a
+            # PREVIOUS --refresh/replay vendored out of staging. Otherwise a
+            # second --refresh sees the whole previous AppStream/CRB closure
+            # sitting in staging, counts it as "already ours" (step 1), and
+            # discards it from the new result -- writing a lock-file that
+            # covers only a small delta (or hitting the zero-kept FATAL),
+            # while the stale RPMs keep the local build looking fine. Moved
+            # out = (a) every staged file whose NEVRA is in the current
+            # lock-file, plus (b) every other staged file sharing a NAME
+            # with one of those (an older vendored version left behind by an
+            # earlier lock). What remains in staging is then only genuinely
+            # foreign packages (this projects own builds, EPEL closure,
+            # artcraft-launcher, Chrome), exactly like a first-ever run.
+            echo "==> Step 0/9: moving the previous AppStream/CRB closure (per the current lock-file) out of staging" >&2
+            rm -rf "${PREV_DIR}"
+            mkdir -p "${PREV_DIR}/x86_64" "${PREV_DIR}/noarch"
+            if [[ -s "${LOCK}" ]]; then
+                grep -v "^[[:space:]]*\$" "${LOCK}" | sort -u > /tmp/old-lock.txt
+            else
+                : > /tmp/old-lock.txt
+            fi
+            all_staged=( /work/repo-staging/x86_64/*.rpm /work/repo-staging/noarch/*.rpm )
+            : > /tmp/staged-name-file.txt
+            if [[ ${#all_staged[@]} -gt 0 ]]; then
+                rpm -qp --qf "%{name}\n" "${all_staged[@]}" 2>/tmp/staged-names.stderr > /tmp/staged-names-only.txt
+                check_dnf_stderr /tmp/staged-names.stderr "rpm -qp staged name map"
+                paste -d " " /tmp/staged-names-only.txt <(printf "%s\n" "${all_staged[@]}") > /tmp/staged-name-file.txt
+            fi
+            : > /tmp/old-lock-names.txt
+            while read -r name path; do
+                base="$(basename "${path}" .rpm)"
+                if grep -qxF "${base}" /tmp/old-lock.txt; then echo "${name}"; fi
+            done < /tmp/staged-name-file.txt | sort -u > /tmp/old-lock-names.txt
+            moved_prev=0
+            while read -r name path; do
+                if grep -qxF "${name}" /tmp/old-lock-names.txt; then
+                    d="$(basename "$(dirname "${path}")")"
+                    mv "${path}" "${PREV_DIR}/${d}/"
+                    moved_prev=$((moved_prev+1))
+                fi
+            done < /tmp/staged-name-file.txt
+            echo "    (previous lock-file: $(wc -l < /tmp/old-lock.txt) NEVRA(s); moved ${moved_prev} previously-vendored RPM file(s) aside to ${PREV_DIR})" >&2
+
+            echo "==> Step 1/9: building the local-origin name set from the remaining (genuinely foreign) staged RPMs" >&2
             staged_rpms=( /work/repo-staging/x86_64/*.rpm /work/repo-staging/noarch/*.rpm )
             if [[ ${#staged_rpms[@]} -eq 0 ]]; then
                 echo "FATAL: no RPMs found under /work/repo-staging/{x86_64,noarch} -- expected this projects own builds plus the EPEL and Chrome vendor runs to already be staged there before computing the AppStream/CRB closure." >&2
@@ -230,15 +317,16 @@ else
             fi
             rpm -qp --qf "%{name}\n" "${staged_rpms[@]}" 2>/tmp/local-origin.stderr | sort -u > /tmp/local-origin-names.txt
             check_dnf_stderr /tmp/local-origin.stderr "rpm -qp local-origin name set"
+            for f in "${staged_rpms[@]}"; do basename "${f}" .rpm; done | sort -u > /tmp/foreign-nevras.txt
             n_local="$(wc -l < /tmp/local-origin-names.txt)"
             echo "    (${n_local} locally-staged package name(s), from ${#staged_rpms[@]} RPM file(s))" >&2
 
-            echo "==> Step 2/8: seeds = the 19-name manifest + google-chrome-stable" >&2
+            echo "==> Step 2/9: seeds = the 19-name manifest + google-chrome-stable" >&2
             mapfile -t seed_names < <(grep -v "^[[:space:]]*\$" /work/manifests/cutefish-el-packages.txt)
             seed_names+=( "google-chrome-stable" )
             echo "    (${#seed_names[@]} seed name(s): ${seed_names[*]})" >&2
 
-            echo "==> Step 3/8: enabling the throwaway local-staging repo and refreshing its scratch repodata" >&2
+            echo "==> Step 3/9: enabling the throwaway local-staging repo and refreshing its scratch repodata" >&2
             # baseos/appstream/crb are already enabled by default in this
             # image. The local-staging repo below is added so the 20 seed
             # names that are NOT on baseos/appstream/crb (this projects own
@@ -276,7 +364,7 @@ EOF
             dnf clean metadata >/tmp/dnfclean.out 2>/tmp/dnfclean.stderr
             check_dnf_stderr /tmp/dnfclean.stderr "dnf clean metadata"
 
-            echo "==> Step 4/8: resolving the 20-seed closure against a genuinely EMPTY installroot" >&2
+            echo "==> Step 4/9: resolving the 20-seed closure against a genuinely EMPTY installroot" >&2
             EMPTY_ROOT="$(mktemp -d)"
             DL_DIR="$(mktemp -d)"
             # Belt-and-suspenders: assert the installroot really starts
@@ -303,7 +391,7 @@ EOF
             fi
             echo "    (${total_downloaded} RPM(s) landed in the download transaction)" >&2
 
-            echo "==> Step 5/8: discarding already-ours packages, keeping genuine new baseos/appstream/crb ones" >&2
+            echo "==> Step 5/9: discarding already-ours packages, keeping genuine new baseos/appstream/crb ones" >&2
             kept=()
             discarded=0
             for f in "${downloaded_rpms[@]}"; do
@@ -322,26 +410,61 @@ EOF
                 exit 1
             fi
 
-            echo "==> Step 6/8: writing kept NEVRAs to the lock-file" >&2
+            echo "==> Step 6/9: computing the new lock-file contents (written only after Step 8 passes)" >&2
             for f in "${kept[@]}"; do
                 rpm -qp --qf "%{name}-%{version}-%{release}.%{arch}\n" "${f}"
             done | sort -u > /tmp/appstream-crb-vendor.expected.txt.new
             n_kept_lines="$(wc -l < /tmp/appstream-crb-vendor.expected.txt.new)"
-            mv /tmp/appstream-crb-vendor.expected.txt.new /work/manifests/appstream-crb-vendor.expected.txt
 
-            echo "==> Step 7/8: moving kept RPMs into /work/repo-staging/{x86_64,noarch}" >&2
+            echo "==> Step 7/9: moving kept RPMs into /work/repo-staging/{x86_64,noarch}" >&2
             for f in "${kept[@]}"; do
                 [[ -e "${f}" ]] || continue
                 arch="$(rpm -qp --qf "%{arch}" "${f}")"
                 if [[ "${arch}" == "noarch" ]]; then
-                    mv -v "${f}" "/work/repo-staging/noarch/$(basename "${f}")" >&2
+                    dest="/work/repo-staging/noarch/$(basename "${f}")"
                 else
-                    mv -v "${f}" "/work/repo-staging/x86_64/$(basename "${f}")" >&2
+                    dest="/work/repo-staging/x86_64/$(basename "${f}")"
                 fi
+                echo "${dest}" >> /tmp/moved-in.txt
+                mv -v "${f}" "${dest}" >&2
             done
 
-            echo "==> Step 8/8: final counts" >&2
-            echo "REFRESH_COUNTS: total_downloaded=${total_downloaded} discarded_already_ours=${discarded} kept_new=${#kept[@]} lockfile_lines=${n_kept_lines}"
+            # Step 8: the inverse ("remove what is no longer needed")
+            # check, folded in from Task 3s deferred minor. The previous
+            # closure was moved aside in Step 0 and is NOT moved back, so
+            # anything that was in the old lock-file but is not in the new
+            # one is already gone from staging; this step proves it, and
+            # proves staging now holds EXACTLY foreign + new-lock RPMs --
+            # no stale leftovers, nothing missing.
+            echo "==> Step 8/9: verifying staging == foreign RPMs + new lock-file, with no stale previously-vendored RPM left behind" >&2
+            for f in /work/repo-staging/x86_64/*.rpm /work/repo-staging/noarch/*.rpm; do
+                basename "${f}" .rpm
+            done | sort > /tmp/staged-now.txt
+            sort -u /tmp/foreign-nevras.txt /tmp/appstream-crb-vendor.expected.txt.new > /tmp/staged-expected.txt
+            if ! diff -u /tmp/staged-expected.txt /tmp/staged-now.txt >&2; then
+                echo "FATAL: staged RPM set does not equal foreign RPMs + new lock-file (diff above: - expected, + actually staged)." >&2
+                exit 1
+            fi
+            comm -23 /tmp/old-lock.txt /tmp/appstream-crb-vendor.expected.txt.new > /tmp/dropped.txt
+            comm -13 /tmp/old-lock.txt /tmp/appstream-crb-vendor.expected.txt.new > /tmp/added.txt
+            while IFS= read -r nevra; do
+                for d in x86_64 noarch; do
+                    if [[ -e "/work/repo-staging/${d}/${nevra}.rpm" ]]; then
+                        echo "FATAL: ${nevra} was in the previous lock-file, is NOT in the new one, but is still staged at /work/repo-staging/${d}/" >&2
+                        exit 1
+                    fi
+                done
+            done < /tmp/dropped.txt
+            echo "    OK: $(wc -l < /tmp/staged-now.txt) staged = $(wc -l < /tmp/foreign-nevras.txt) foreign + ${n_kept_lines} locked; vs. previous lock: $(wc -l < /tmp/dropped.txt) dropped (removed from staging), $(wc -l < /tmp/added.txt) added" >&2
+            if [[ -s /tmp/dropped.txt ]]; then sed "s/^/      - /" /tmp/dropped.txt >&2; fi
+            if [[ -s /tmp/added.txt ]]; then sed "s/^/      + /" /tmp/added.txt >&2; fi
+
+            mv /tmp/appstream-crb-vendor.expected.txt.new /work/manifests/appstream-crb-vendor.expected.txt
+            refresh_succeeded=1
+            rm -rf "${PREV_DIR}"
+
+            echo "==> Step 9/9: final counts" >&2
+            echo "REFRESH_COUNTS: total_downloaded=${total_downloaded} discarded_already_ours=${discarded} kept_new=${#kept[@]} lockfile_lines=${n_kept_lines} previous_lockfile_lines=$(wc -l < /tmp/old-lock.txt) dropped=$(wc -l < /tmp/dropped.txt) added=$(wc -l < /tmp/added.txt)"
         '
 fi
 
