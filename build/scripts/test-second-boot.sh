@@ -10,9 +10,26 @@
 # system's SECOND boot, i.e. its first normal boot as an installed OS -- and
 # verifies three things with real, pasted evidence:
 #
-#   1. The boot reaches SDDM's graphical greeter (systemd's graphical.target
-#      with sddm.service actually started), not a text-mode login or an
-#      emergency/rescue shell.
+#   1. The boot reaches SDDM's graphical greeter, not a text-mode login or
+#      an emergency/rescue shell. Two independent signals are required:
+#        a. systemd: sddm.service started AND graphical.target reached (serial
+#           console) -- proves the kickstart's %post enable/set-default.
+#        b. a greeter actually RENDERED: the guest gets a real virtual GPU
+#           (`-vga virtio`, i.e. a virtio_gpu DRM device -- the
+#           sddm-wayland-generic greeter runs on weston, which cannot start
+#           without DRM; the earlier `-vga none` could never show one), and
+#           at the end of the wait a QEMU-monitor screendump of the guest's
+#           screen is taken, kept as evidence
+#           (qemu-logs/second-boot.screen.png/.ppm), and asserted to be a
+#           real graphical frame (thousands of distinct colours, not a
+#           near-monochrome text console or a blank/black screen).
+#      Why not the systemd journal (as first suggested by the final review):
+#      the installed system's journal is VOLATILE (no /var/log/journal -- the
+#      RHEL/Rocky default, checked offline on this exact disk), so nothing
+#      from the boot survives for an offline read, and enabling persistent
+#      journaling would mean changing the shipped kickstarts just for a test.
+#      The screendump is a stronger signal anyway: it shows the greeter
+#      itself, not a log line claiming it started.
 #   2. `rpm -q cups cups-filters ghostscript hplip mactahoe-gtk-theme
 #      mactahoe-icon-theme` all resolve on the installed disk.
 #   3. /etc/os-release shows the Task 6 branding, NAME="Cutefish-EL".
@@ -124,6 +141,7 @@ require_bin() { command -v "$1" >/dev/null 2>&1 || fatal "$1 not found on PATH";
 require_bin qemu-system-x86_64
 require_bin qemu-img
 require_bin podman
+require_bin python3
 
 [[ -f "${DISK}" ]] || fatal "installed disk not found at ${DISK} -- run build-and-test the install (Task 8) first"
 
@@ -233,14 +251,47 @@ stop_qemu() {
     wait "${pid}" 2>/dev/null || true
 }
 
-echo "==> booting ${DISK} directly (no -cdrom, -accel kvm -cpu host), serial console captured to ${BOOT_LOG}"
+SCREEN_PPM="${LOG_DIR}/second-boot.screen.ppm"
+SCREEN_PNG="${LOG_DIR}/second-boot.screen.png"
+rm -f "${SCREEN_PPM}" "${SCREEN_PNG}"
+# HMP monitor on a unix socket, used only to take the screendump. Kept in a
+# short /tmp path: unix socket paths must be < 108 bytes, which a custom
+# CUTEFISH_EL_ISO_WORK could exceed.
+MON_DIR="$(mktemp -d /tmp/cfel-mon.XXXXXX)"
+MON_SOCK="${MON_DIR}/mon.sock"
+trap 'cleanup_tmp; rm -rf "${MON_DIR}"' EXIT
+
+# Send HMP commands (one per argument) to the monitor socket.
+hmp() {
+    python3 -I - "${MON_SOCK}" "$@" <<'PYEOF'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.settimeout(10)
+time.sleep(0.5)
+try:
+    s.recv(65536)
+except socket.timeout:
+    pass
+for cmd in sys.argv[2:]:
+    s.sendall(cmd.encode() + b"\n")
+    time.sleep(3)
+    try:
+        s.recv(65536)
+    except socket.timeout:
+        pass
+s.close()
+PYEOF
+}
+
+echo "==> booting ${DISK} directly (no -cdrom, -accel kvm -cpu host, -vga virtio so a real DRM device exists for the greeter), serial console captured to ${BOOT_LOG}"
 nohup qemu-system-x86_64 \
     -name "cutefish-el-second-boot" \
     -M pc -accel kvm -cpu host -smp "${QEMU_SMP}" -m "${QEMU_RAM_MB}" \
     -drive file="${DISK}",if=virtio,format=qcow2 \
     -boot order=c \
     -serial file:"${BOOT_LOG}" \
-    -display none -vga none -monitor none -no-reboot \
+    -display none -vga virtio -monitor unix:"${MON_SOCK}",server,nowait -no-reboot \
     >"${RUN_LOG}" 2>&1 &
 qpid=$!
 disown "${qpid}" 2>/dev/null || true
@@ -270,7 +321,13 @@ while (( elapsed < BOOT_TIMEOUT_SEC )); do
     sleep "${POLL_INTERVAL_SEC}"
     elapsed=$(( elapsed + POLL_INTERVAL_SEC ))
 done
-echo "==> waited ${elapsed}s; stopping qemu now to force the serial log to flush fully, then inspecting it"
+echo "==> waited ${elapsed}s; taking a screendump of the guest's screen via the QEMU monitor"
+if kill -0 "${qpid}" 2>/dev/null; then
+    hmp "screendump ${SCREEN_PPM}" || echo "    WARNING: monitor screendump (ppm) command failed" >&2
+    # PNG copy purely for humans viewing the evidence; best-effort.
+    hmp "screendump ${SCREEN_PNG} -f png" || true
+fi
+echo "==> stopping qemu now to force the serial log to flush fully, then inspecting it"
 
 stop_qemu "${qpid}"
 
@@ -314,6 +371,43 @@ else
     echo "==> OK: second boot reached SDDM's graphical target cleanly (sddm.service started, graphical.target reached, no emergency/rescue/failure markers)."
 fi
 
+# --- greeter actually rendered? (screendump analysis, see header point 1b) ---
+# A text console (fbcon/getty) or a blank screen has a handful of distinct
+# colours; the SDDM greeter (wallpaper gradient + anti-aliased text) has
+# thousands. The thresholds are deliberately far apart from both.
+SCREEN_MIN_COLOURS=1000
+if [[ ! -s "${SCREEN_PPM}" ]]; then
+    echo "FATAL: no screendump was captured at ${SCREEN_PPM} -- cannot confirm a greeter rendered." >&2
+    OVERALL_FAIL=1
+else
+    screen_stats="$(python3 -I - "${SCREEN_PPM}" <<'PYEOF'
+import re, sys
+data = open(sys.argv[1], "rb").read()
+# Binary PPM (P6): magic, width, height, maxval, ONE whitespace byte, then
+# raw RGB. QEMU writes no comments.
+m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)\s", data)
+assert m, "not a P6 ppm"
+w, h = int(m.group(1)), int(m.group(2))
+pix = data[m.end(): m.end() + w * h * 3]
+colours = set(pix[i:i + 3] for i in range(0, len(pix), 3))
+dark = sum(1 for i in range(0, len(pix), 3) if pix[i] < 16 and pix[i + 1] < 16 and pix[i + 2] < 16)
+print(f"width={w} height={h} distinct_colours={len(colours)} near_black_pct={100 * dark // (w * h)}")
+PYEOF
+)" || screen_stats="ANALYSIS-FAILED"
+    echo "    screendump: ${SCREEN_PPM} (${screen_stats}); human-viewable copy: ${SCREEN_PNG}"
+    n_colours="$(sed -n 's/.*distinct_colours=\([0-9]*\).*/\1/p' <<<"${screen_stats}")"
+    black_pct="$(sed -n 's/.*near_black_pct=\([0-9]*\).*/\1/p' <<<"${screen_stats}")"
+    if [[ -z "${n_colours}" || -z "${black_pct}" ]]; then
+        echo "FATAL: could not analyse the screendump (${screen_stats})." >&2
+        OVERALL_FAIL=1
+    elif (( n_colours < SCREEN_MIN_COLOURS || black_pct > 90 )); then
+        echo "FATAL: the screendump does not look like a rendered greeter (${n_colours} distinct colours, ${black_pct}% near-black; need >= ${SCREEN_MIN_COLOURS} colours and <= 90% near-black) -- most likely a text console or blank screen." >&2
+        OVERALL_FAIL=1
+    else
+        echo "==> OK: a graphical greeter was rendered on the guest's virtual GPU (${n_colours} distinct colours, ${black_pct}% near-black) -- see ${SCREEN_PNG}."
+    fi
+fi
+
 # ---------------------------------------------------------------------------
 # Step C: confirm the disk is still structurally sound (non-destructive).
 # ---------------------------------------------------------------------------
@@ -333,7 +427,7 @@ echo "=============================================================="
 echo " SUMMARY"
 echo "=============================================================="
 if [[ "${OVERALL_FAIL}" -eq 0 ]]; then
-    echo "  ALL CHECKS PASSED: packages resolve, os-release is branded, second boot reaches SDDM/graphical.target, disk intact."
+    echo "  ALL CHECKS PASSED: packages resolve, os-release is branded, second boot reaches SDDM/graphical.target, a greeter is rendered on screen, disk intact."
 else
     echo "  ONE OR MORE CHECKS FAILED -- see FATAL lines above."
 fi
