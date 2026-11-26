@@ -211,10 +211,40 @@ podman run --rm \
         xorriso -indev "${BASE_ISO}" -outdev "${OUT}" -boot_image any replay -map "${TREE}" / -compliance no_emul_toc -commit
 
         echo "==> Verifying the OUTPUT ISO: boot record" >&2
-        xorriso -indev "${OUT}" -report_system_area plain 2>&1 | grep -i "Boot record"
+        BOOT_RECORD_LINE="$(xorriso -indev "${OUT}" -report_system_area plain 2>&1 | grep -i "Boot record" | head -1)"
+        echo "    ${BOOT_RECORD_LINE}" >&2
+        if [[ -z "${BOOT_RECORD_LINE}" ]]; then
+            echo "FATAL: no Boot record line found in xorriso -report_system_area plain output for ${OUT} -- the El Torito boot catalog may not have survived remastering" >&2
+            exit 1
+        fi
+        for substr in "El Torito" "protective-msdos-label" "grub2-mbr" "GPT"; do
+            case "${BOOT_RECORD_LINE}" in
+                *"${substr}"*) ;;
+                *)
+                    echo "FATAL: output ISO boot record is missing expected substring \"${substr}\" -- the boot catalog may have been corrupted by remastering." >&2
+                    echo "    expected to contain: El Torito, protective-msdos-label, grub2-mbr, GPT (all four)" >&2
+                    echo "    actual line:          ${BOOT_RECORD_LINE}" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+        echo "    OK: boot record contains El Torito / protective-msdos-label / grub2-mbr / GPT, as expected" >&2
 
         echo "==> Verifying the OUTPUT ISO: volume id" >&2
-        xorriso -indev "${OUT}" -pvd_info 2>&1 | grep -i "Volume id"
+        VOLUME_ID_LINE="$(xorriso -indev "${OUT}" -pvd_info 2>&1 | grep -i "^Volume [Ii]d" | head -1)"
+        if [[ -z "${VOLUME_ID_LINE}" ]]; then
+            echo "FATAL: no Volume id line found in xorriso -pvd_info output for ${OUT}" >&2
+            exit 1
+        fi
+        ACTUAL_VOLID="$(awk -F": " "{print \$2}" <<<"${VOLUME_ID_LINE}" | tr -d "\047" | sed "s/[[:space:]]*\$//")"
+        if [[ "${ACTUAL_VOLID}" != "${EXPECTED_VOLID}" ]]; then
+            echo "FATAL: output ISO volume id does not match the required value -- remastering must never change the volume label (the kernel line and grub.cfg both locate the medium via this exact LABEL)." >&2
+            echo "    expected: ${EXPECTED_VOLID}" >&2
+            echo "    actual:   ${ACTUAL_VOLID}" >&2
+            echo "    raw line: ${VOLUME_ID_LINE}" >&2
+            exit 1
+        fi
+        echo "    OK: volume id is exactly \"${ACTUAL_VOLID}\" (expected \"${EXPECTED_VOLID}\")" >&2
     '
 
 echo "==> Verifying none of the four boot-critical images/ files were touched (re-hashing against .treeinfo's own pinned [checksums])"
