@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Diseño: Plan 3 — Remaster de ISO y Kickstart</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1c1c1e; --muted: #6e6e73; --accent: #0a84ff;
+    --code-bg: #f2f2f7; --border: #e5e5ea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1e; --fg: #f2f2f7; --muted: #a1a1a6; --accent: #409cff;
+      --code-bg: #2c2c2e; --border: #3a3a3c; }
+  }
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    max-width: 860px; margin: 0 auto; padding: 24px 16px 64px;
+    line-height: 1.55;
+  }
+  h1 { font-size: 1.8rem; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+  h2 { font-size: 1.35rem; margin-top: 2.2em; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  h3 { font-size: 1.08rem; margin-top: 1.6em; color: var(--accent); }
+  code { background: var(--code-bg); padding: 0.15em 0.4em; border-radius: 6px; font-size: 0.92em; }
+  pre { background: var(--code-bg); padding: 12px 16px; border-radius: 10px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  ul, ol { padding-left: 1.4em; }
+  li { margin: 0.3em 0; }
+  li.task { list-style: none; margin-left: -1.4em; display: flex; gap: 0.5em; align-items: flex-start; }
+  li.task .checkbox { flex-shrink: 0; opacity: 0.6; }
+  li.task span.done { color: var(--muted); text-decoration: line-through; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+  a { color: var(--accent); }
+  p { margin: 0.6em 0; }
+</style>
+</head>
+<body>
+<h1>Diseño: Plan 3 — Remaster de ISO y Kickstart</h1>
+<p>Documento de diseño del Plan 3 (el último de los tres planes de <code>Diseno-Cutefish-EL.md</code>), para aprobación antes de pasar a <code>superpowers:writing-plans</code>. Complementa el diseño maestro, que ya fijó la arquitectura general de este plan (remasterizar <code>minimal.iso</code> con <code>xorriso</code>, repo propio embebido, kickstart con grupo de software propio) y no se vuelve a discutir aquí.</p>
+<h2>Intención y por qué</h2>
+<p>Los Planes 1 y 2 ya dejan un repo propio, firmado, con el stack completo de Cutefish-EL (toolkit/framework/core/compositor/filemanager/settings/portal, iconos y fondos, temas MacTahoe, SDDM, Artcraft Launcher, el paquete <code>cutefish-el-defaults</code>) y verificado por instalación limpia (<code>test-cleanroom-install.sh</code>). Lo que falta para cumplir el objetivo original del usuario — "un producto instalable en formato iso que se pueda usar desde un usb o grabar a un dvd" — es empaquetar ese repo dentro de una ISO real, arrancable e instalable con Anaconda, sin depender de red.</p>
+<p>Antes de escribir el plan de implementación se hizo un spike real (no solo lectura de documentación) para resolver las incógnitas que el diseño maestro dejó abiertas explícitamente en su sección "Queda a quien lo construya": si el remaster con <code>xorriso</code> preserva el arranque BIOS/UEFI, cómo se embebe un repo propio de forma que Anaconda lo encuentre, y si el tamaño final sigue cabiendo en un DVD. Las tres quedaron resueltas con evidencia real, más un hallazgo que no estaba previsto y cambia el alcance de este plan (ver más abajo).</p>
+<h2>Objetivos (heredados del diseño maestro, sin cambios)</h2>
+<ul>
+<li>ISO instalable para x86_64, basada en Rocky Linux 10.3, usable desde USB o grabada en DVD de capa simple (4.7 GB).</li>
+<li>Instalación completamente offline.</li>
+<li>Conjunto de paquetes: Minimal Install + CUPS/HPLIP/impresión + la pila de Cutefish + los temas + Firefox + Artcraft Launcher (decidido durante el Plan 2). Nada de más.</li>
+<li><strong>Añadido en esta etapa</strong>: Google Chrome, vendorizado en el mismo repo, offline, y elegible al momento de instalar vía una entrada adicional del menú de arranque (ver hallazgo 12 y la decisión correspondiente). Opcional, no se instala por defecto.</li>
+</ul>
+<h2>Hallazgos del spike (verificados con evidencia real, no se vuelven a discutir)</h2>
+<ol>
+<li><strong>Descarga e integridad de <code>minimal.iso</code> verificadas de extremo a extremo.</strong> Se descargó <code>Rocky-10.3-20261113.0-x86_64-minimal.iso</code> (build fechado del directorio <code>10.3/isos/x86_64/</code>, 1,592,983,552 bytes) y se verificó su SHA-256 contra el <code>CHECKSUM</code> oficial, y la firma GPG de ese <code>CHECKSUM</code> contra la clave real de Rocky Linux 10 (<code>RPM-GPG-KEY-Rocky-10</code>, fingerprint <code>FC22 6859 C086 0BF0 DDB9 5B08 5B10 6C73 6FED FC85</code>, UID "Release Engineering (Rocky Linux 10)") — no la clave genérica <code>rockyofficial</code>, que firma otra cosa. <strong>Regla para la implementación</strong>: el plan debe fijar este build exacto (nombre con fecha, no el símlink <code>Rocky-10-latest-...</code>) y repetir esta misma verificación de firma antes de remasterizar.</li>
+</ul>
+<ol>
+<li><strong>Estructura real de <code>minimal.iso</code> — arranque híbrido GRUB2, sin isolinux.</strong> Todo el arranque (BIOS y UEFI) es GRUB2: <code>images/eltorito.img</code> (catálogo El Torito, BIOS) y <code>images/efiboot.img</code> (imagen FAT16 con <code>EFI/BOOT/*.efi</code>, UEFI), combinados en un esquema híbrido <code>--grub2-mbr</code> + GPT (partición 2 añadida vía <code>-append_partition</code>). Hay dos archivos de menú GRUB equivalentes y <strong>ambos deben editarse de forma idéntica</strong>: <code>boot/grub2/grub.cfg</code> (BIOS) y <code>EFI/BOOT/grub.cfg</code> (UEFI). El menú arranca buscando el volumen por <strong>label</strong> (<code>search -l 'Rocky-10-3-x86_64-dvd'</code> y <code>inst.stage2=hd:LABEL=Rocky-10-3-x86_64-dvd</code>): si se cambia el volume ID al remasterizar sin actualizar ambas referencias, el arranque falla (lo reprodujimos: "no such device" en GRUB y luego <code>dracut-initqueue</code> sin poder resolver <code>/dev/root</code>). <code>.treeinfo</code> fija además checksums SHA-256 de <code>eltorito.img</code>, <code>install.img</code>, <code>initrd.img</code> y <code>vmlinuz</code>: mientras el plan no los toque, siguen siendo válidos.</li>
+</ul>
+<ol>
+<li><strong>Receta de remaster que preserva el arranque, confirmada por reconstrucción + reinspección.</strong> <code>xorriso -indev minimal.iso -outdev nueva.iso -boot_image any replay -map &lt;árbol-nuevo&gt; / -compliance no_emul_toc -commit</code>. <strong>El orden importa</strong>: <code>-boot_image any replay</code> debe ir <em>antes</em> de <code>-map</code> — en el orden inverso xorriso falla con "Cannot enable EL Torito boot image... not a data file in the ISO filesystem". Tras el commit, volver a abrir la ISO de salida confirma el mismo <code>Boot record: El Torito, MBR protective-msdos-label grub2-mbr cyl-align-off GPT</code> que tenía el original.</li>
+</ul>
+<ol>
+<li><strong>Mecanismo de repo embebido, confirmado por el solver real de Anaconda.</strong> Un directorio propio en la raíz de la ISO (p. ej. <code>/CutefishEL/</code>, nuestro repo ya firmado de los Planes 1-2) es alcanzable desde un kickstart con <code>repo --name=cutefish-el --baseurl=file:///run/install/repo/CutefishEL --cost=100</code> — Anaconda monta el medio de instalación en <code>/run/install/repo/</code> y nuestro subdirectorio aparece ahí tal cual. Confirmado porque los mensajes de error del solver, antes de resolver el hallazgo 6, decían literalmente <code>... needed by cutefish-toolkit-0.1-1.el10.x86_64 from cutefish-el</code> — el repo se leía correctamente.</li>
+</ul>
+<ol>
+<li><strong>No hace falta tocar <code>comps.xml</code>.</strong> <code>minimal.iso</code> trae su propio <code>comps-Minimal.x86_64.xml</code> con un <code>minimal-environment</code> (<code>grouplist=core</code>, <code>optionlist=standard</code>), pero un kickstart puede simplemente listar <code>@core</code> + nombres de paquete exactos en <code>%packages</code> sin definir un grupo/entorno propio. Se simplifica el plan: ninguna tarea de "inyectar un grupo propio en comps".</li>
+</ul>
+<ol>
+<li><strong>Hallazgo crítico, no previsto en el diseño maestro: <code>minimal.iso</code> no trae AppStream ni CRB.</strong> El repo propio de <code>minimal.iso</code> (nombre interno "Minimal") tiene solo 26 paquetes — justo los necesarios para <code>@core</code>. Nuestra pila (Cutefish/Qt6/mesa/wayland/pipewire, MacTahoe, SDDM, impresión, Firefox, Artcraft) depende de paquetes reales de AppStream y CRB (Qt6, mesa-vulkan-drivers, pipewire, fontconfig, cairo, poppler, sane-backends, etc.) que simplemente no están en el medio. Lo reprodujimos con un arranque real en QEMU: Anaconda rechazó la selección de software con mensajes reales <code>nothing provides libGLESv2.so.2()(64bit) needed by cutefish-toolkit...</code>, <code>nothing provides libQt6Quick.so.6()(64bit) needed by sddm...</code>, etc. (12 "Problem N" distintos, 30 líneas "nothing provides" solo en la primera pasada). <strong>Esto no es un defecto de nuestros <code>.spec</code>: es que el medio de instalación elegido no lleva esas librerías.</strong> Este plan debe vendorizar también el cierre transitivo de AppStream/CRB que nuestra pila necesita, con el mismo patrón que <code>vendor-epel-runtime.sh</code> ya usa para EPEL (Planes 1-2), extendido a estos dos repos.</li>
+</ul>
+<ol>
+<li><strong>Método correcto para calcular ese cierre, verificado por dos intentos fallidos y uno exitoso.</strong> Calcular el cierre con <code>dnf install --downloadonly</code> o <code>dnf download --resolve</code> <strong>dentro del contenedor de build ya poblado</strong> subestima el hueco real: el contenedor ya trae instaladas de fábrica muchas de las mismas librerías que un Anaconda recién arrancado NO tiene (<code>fontconfig</code>, <code>libjpeg-turbo</code>, <code>cairo</code>, <code>poppler</code>, etc.), así que el resolver nunca las añade a la descarga — lo reprodujimos dos veces, cada vez destapando una capa más de dependencias transitivas no vendorizadas (impresión → <code>libcupsfilters</code> → <code>poppler-utils</code>/<code>cairo</code> → ...). El método que sí da el cierre completo y correcto en una sola pasada es resolver contra una <strong>installroot vacía de verdad</strong>: <code>dnf --installroot=&lt;dir-vacío&gt; --releasever=10 install -y --downloadonly --downloaddir=&lt;dir&gt; &lt;lista-de-paquetes&gt;</code>. Con este método se obtuvieron 552 paquetes adicionales reales (~540 MB) en una sola pasada, y la ISO reconstruida con ellos instaló limpio sin ningún error de dependencias.</li>
+</ul>
+<ol>
+<li><strong>Tamaño final verificado, el objetivo de DVD no está en riesgo.</strong> <code>minimal.iso</code> (1.59 GB) + nuestro repo firmado (actualmente ~250 MB con SRPMS/debuginfo, ~80 MB si se recortan — son artefactos de build, no hace falta instalarlos) + el cierre de AppStream/CRB vendorizado (~540 MB calculado contra installroot vacía, probablemente menos tras deduplicar contra lo que <code>@core</code> ya trae en el medio) ≈ 2.1–2.4 GB. Quedan <strong>más de 2 GB libres</strong> respecto al límite de 4.7 GB de un DVD de capa simple. El ISO de prueba real construido en el spike (con el cierre completo de 552 paquetes vendorizado) pesó 2.3 GB.</li>
+</ul>
+<ol>
+<li><strong>Prueba de instalación real de extremo a extremo, exitosa.</strong> Con el ISO remasterizado (repo propio + cierre AppStream/CRB/EPEL completo + kickstart con <code>%packages</code> = <code>@core</code> + <code>cups cups-filters ghostscript hplip firefox</code> + toda la pila Cutefish + MacTahoe + <code>sddm</code> + <code>artcraft-launcher</code> + <code>cutefish-el-defaults</code>), arrancado en QEMU (BIOS, <code>-cpu host</code>, 4 GB RAM) con un disco virtual de 20 GB: la instalación completa — particionado automático (XFS + LVM + swap + biosboot), resolución de dependencias (<code>Custom software selected</code>, sin ningún <code>[!]</code>), descarga/instalación de los ~589 paquetes resultantes (~2.3 GB) y scripts de post-instalación — terminó sin errores (sin tracebacks, sin fallos de scriptlet) y el sistema llegó a apagar/reiniciar sus propios servicios de systemd de forma limpia (<code>Reached target reboot.target</code>, <code>reboot: Restarting system</code>). Esta es la prueba de viabilidad más fuerte posible a nivel de instalador sin hardware físico.</li>
+</ul>
+<ol>
+<li><strong>La pausa interactiva de Anaconda en modo texto no es incondicional.</strong> El hub de texto ("Please make a selection... 'b' to begin") solo se queda esperando confirmación mientras algún punto está marcado <code>[!]</code> (en nuestras pruebas, siempre por el error de dependencias del hallazgo 6). Con el <code>%packages</code> completo y sin errores, Anaconda imprime <code>Starting automated install.</code> y continúa sola, sin que haga falta enviarle ninguna tecla. Esto es relevante para la UX de instalación: un kickstart completo de verdad da una instalación de texto esencialmente desatendida.</li>
+</ul>
+<ol>
+<li><strong>Hallazgo colateral, ya corregido, no es un defecto del plan ni de <code>sign-repo.sh</code>.</strong> El <code>build/repo-staging</code> local tenía un <code>artcraft-launcher</code> cuyo tamaño/checksum en <code>repodata</code> no coincidía con el archivo real en disco (quedó así por un retoque manual posterior al último <code>createrepo_c</code>, fuera del pipeline <code>build-all.sh</code>). Se confirmó leyendo <code>sign-repo.sh</code>: su orden interno (firmar todo → <em>luego</em> <code>createrepo_c</code>) es correcto; el problema era solo un estado local desactualizado. Se corrigió re-ejecutando <code>sign-repo.sh</code> una vez. <strong>Lección para la implementación</strong>: <code>sign-repo.sh</code> debe ser siempre el último paso antes de empaquetar la ISO; cualquier modificación manual de un RPM después de eso invalida el repo hasta volver a firmarlo/indexarlo.</li>
+</ul>
+<ol>
+<li><strong>Google Chrome, verificado con el RPM real descargado y examinado (añadido tras la aprobación inicial del diseño).</strong> El enlace <code>.../google-chrome-stable_current_amd64.rpm</code> que se barajó inicialmente da 404: Google usa el sufijo <code>amd64</code> solo para el <code>.deb</code>. El RPM real está en <code>https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm</code> (149 MB, NEVRA <code>google-chrome-stable-158.0.8127.88-1.x86_64</code>). Su metadato de licencia es <code>License: Multiple, see https://chrome.google.com/</code> — binario propietario de Google, distinto de todo lo demás del repo (FOSS); se vendoriza de todos modos porque el usuario lo decidió explícitamente, pero el plan debe dejar esto anotado (p. ej. en el README o en el propio nombre del grupo) por transparencia, no por bloqueo. Sus <code>Requires</code> reales (inspeccionados con <code>rpm -qp --requires</code> sobre el archivo descargado) son en su mayoría cubiertos por el cierre de AppStream/CRB del hallazgo 6-7 (gtk3, nss/nspr, cairo, pango, atk/atk-bridge, dbus, vulkan-loader, libudev, etc.); faltan unos pocos adicionales no vistos hasta ahora: <code>wget</code>, <code>xdg-utils</code>, <code>liberation-fonts</code>, <code>ca-certificates</code> (y cualquier dependencia transitiva de esos, a calcular con el mismo método de installroot vacía del hallazgo 7 — no asumido, debe verificarse en la implementación).</li>
+</ul>
+<h2>No-objetivos de este plan</h2>
+<ul>
+<li>Arranque UEFI no se re-probó por separado en QEMU con OVMF en el spike (solo BIOS). La receta de <code>xorriso -boot_image any replay</code> reproduce el catálogo de arranque BIOS y UEFI como una sola operación atómica (ambos <code>-b</code>/<code>-e</code> se reproducen juntos), y <code>EFI/BOOT/grub.cfg</code> se edita por el mismo mecanismo que <code>boot/grub2/grub.cfg</code>, así que hay razón estructural para esperar que funcione igual — pero queda como tarea explícita de verificación de la implementación, no como algo ya probado.</li>
+<li>Secure Boot (cadena de confianza shim/claves inscritas) tampoco se probó — el diseño maestro ya autorizó de antemano "documentar deshabilitar Secure Boot como paso de instalación" si no se puede verificar limpio, así que no bloquea este plan.</li>
+<li>Arrancar la sesión de escritorio Cutefish/SDDM ya instalada (más allá de que el paquete se instale correctamente) es verificación de post-instalación, no de este plan de empaquetado de ISO.</li>
+</ul>
+<h2>Enfoques considerados</h2>
+<p>Ya decidido en el diseño maestro (no se repite la discusión): remasterizar <code>minimal.iso</code> con <code>xorriso</code>, no usar <code>lorax</code>/<code>livemedia-creator</code> ni <code>pungi</code>. El spike confirmó que esa ruta funciona con la receta del hallazgo 3.</p>
+<p>Para el cierre de AppStream/CRB (decisión de esta etapa, por el hallazgo 6):</p>
+<ol>
+<li><strong>Vendorizar el cierre completo dentro del propio repo <code>cutefish-el</code></strong> (recomendado y el que se probó): mismo patrón que EPEL en los Planes 1-2, con un script nuevo (p. ej. <code>vendor-appstream-crb-runtime.sh</code>) que calcule el cierre contra una installroot vacía (hallazgo 7) y descargue los RPMs <em>runtime</em> (no <code>-devel</code>) de <code>baseos</code>/<code>appstream</code>/<code>crb</code> que haga falta, firmándolos con la misma clave del proyecto igual que ya se hace con EPEL. Mantiene la ISO completamente offline y autocontenida.</li>
+<li>Cambiar de medio base a <code>dvd1.iso</code> (que ya trae BaseOS+AppStream): descartado, ya lo descartó el diseño maestro por tamaño (10.8 GB, no cabe en un DVD de capa simple) y el hallazgo 8 muestra que no hace falta: el cierre vendorizado cabe con margen de sobra.</li>
+</ul>
+<p><strong>Mi llamada</strong>: opción 1.</p>
+<h2>Decidido aquí vs. lo que queda a quien lo construya</h2>
+<p>Decidido aquí:</p>
+<ul>
+<li>Base exacta: <code>Rocky-10.3-20261113.0-x86_64-minimal.iso</code> (o el build fechado vigente en el momento de implementar — el plan debe re-verificar firma/checksum, no asumir que este nombre exacto sigue siendo el último).</li>
+<li>Receta de remaster: <code>xorriso ... -boot_image any replay -map ... -commit</code>, en ese orden.</li>
+<li>Repo propio embebido en <code>/CutefishEL/</code> en la raíz de la ISO, referenciado desde el kickstart vía <code>repo --baseurl=file:///run/install/repo/CutefishEL</code>.</li>
+<li>El cierre de AppStream/CRB se vendoriza (no se activa AppStream como repo de red), calculado con <code>--installroot</code> vacía, no contra el contenedor de build ya poblado.</li>
+<li>No se toca <code>comps.xml</code>; <code>%packages</code> usa <code>@core</code> + nombres de paquete explícitos.</li>
+<li><code>sign-repo.sh</code> sigue siendo el último paso de firma antes de ensamblar la ISO.</li>
+<li><strong>Una sola lista de paquetes, machine-readable, como fuente única de verdad</strong> (hallazgo del builder check): hoy el kickstart <code>%packages</code>, el script de vendorización del cierre AppStream/CRB y <code>test-cleanroom-install.sh</code> corren el riesgo de ser tres listas mantenidas a mano por separado — exactamente la clase de bug que ya causó el hallazgo 6 (una lista no reflejaba lo que realmente hacía falta). El plan debe introducir un manifiesto de paquetes de nivel superior (p. ej. <code>build/manifests/cutefish-el-packages.txt</code>, un nombre por línea) que los tres consuman: el generador del kickstart lo vuelca en <code>%packages</code>, el script de vendorización resuelve contra él, y <code>test-cleanroom-install.sh</code> lo usa como su <code>PACKAGES</code> de verificación.</li>
+<li><strong>El cierre de AppStream/CRB se congela en un manifiesto committeado (lock-file), no se recalcula en cada build.</strong> Igual que <code>vendor-epel-runtime.sh</code> ya escribe su propio <code>*.expected.txt</code>, el nuevo script de vendorización de AppStream/CRB debe escribir y comprometer la lista exacta de NEVRAs resueltos contra la installroot vacía (hallazgo 7). Resolver en caliente contra los mirrors de Rocky en cada build arriesgaría que el conjunto de paquetes (y el tamaño final) cambie sin aviso entre una build y la siguiente. Refrescar ese lock-file es una operación explícita y deliberada, no un efecto secundario de cada build.</li>
+<li><strong>Posición en el pipeline</strong>: el nuevo paso de vendorización de AppStream/CRB corre <em>después</em> de construir los specs de Cutefish/MacTahoe y de <code>vendor-epel-runtime.sh</code>/<code>vendor-artcraft-launcher.sh</code>, pero <em>antes</em> de <code>sign-repo.sh</code> — tiene que poder resolver contra nuestros propios paquetes ya construidos (sus <code>Requires</code> reales), igual que la trampa que costó dos intentos en el spike (hallazgo 7) fue resolver contra un entorno que no reflejaba correctamente lo que ya está/no está disponible.</li>
+<li><strong>Un solo repo combinado</strong>, no varios: el cierre de AppStream/CRB se mezcla en el mismo <code>repo-staging</code>/<code>CutefishEL</code> que ya combina nuestros paquetes + EPEL + Artcraft, indexado una sola vez por <code>createrepo_c</code>. No hay colisión de NEVRA esperable entre esos orígenes, y mantiene el kickstart con un solo <code>repo --name=cutefish-el</code>.</li>
+<li><strong>Valores de seguridad del kickstart que no quedan a discreción del implementador</strong> (para que no se improvisen): SELinux en modo <code>enforcing</code> y <code>firewalld</code> habilitado por defecto, siguiendo lo esperado de una base RHEL/Rocky — si el plan termina dejando el resto de la instalación interactiva (ver "queda a quien lo construya" sobre desatendido vs. interactivo), estos dos valores de seguridad se fijan igual, no se dejan a lo que Anaconda elija por defecto sin mirarlo.</li>
+<li><strong>El sistema instalado debe arrancar en modo gráfico por defecto desde el primer reinicio.</strong> Instalar el paquete <code>sddm</code> (hallazgo 9) no implica esto por sí solo: Anaconda, sin más indicación, puede dejar el sistema en <code>multi-user.target</code> (consola de texto). El kickstart debe fijar explícitamente <code>services --enabled=sddm</code> (o el equivalente en <code>%post</code>: <code>systemctl enable sddm.service</code>) y <code>systemctl set-default graphical.target</code> en <code>%post</code>, para que el primer arranque tras la instalación llegue directo a la pantalla de login de SDDM, no a una consola. Esto es distinto de verificar que la sesión de Cutefish funciona una vez logueado (eso sigue siendo verificación de post-instalación, fuera de este plan, ver "No-objetivos").</li>
+<li><strong>La instalación ofrece ambos modos, desatendido e interactivo, y quien instala elige en el momento del arranque</strong> (resuelve el punto que antes quedaba abierto). El menú de arranque GRUB (hallazgo 2, ambos <code>grub.cfg</code>) debe tener dos entradas, cada una apuntando a un kickstart distinto embebido en la ISO:</li>
+<li><em>Automática</em>: kickstart completo (equivalente al <code>ks-test.cfg</code> del spike) — <code>autopart</code>, <code>clearpart</code>, idioma/teclado/zona horaria fijos, sin preguntar nada, <code>reboot</code> al final.</li>
+<li><em>Interactiva</em>: kickstart parcial que solo fija <code>repo</code> y <code>%packages</code> (más los dos valores de seguridad no negociables, SELinux <code>enforcing</code> y <code>firewalld</code>) y omite particionado/idioma/usuario — Anaconda pregunta esas pantallas de forma normal, pero sin tener que resolver red ni repos porque el software ya viene preseleccionado del medio.</li>
+</ul>
+<p>Ambos kickstarts consumen el mismo manifiesto de paquetes de fuente única (ver más abajo), así que no hay dos listas de software que puedan desincronizarse entre sí.</p>
+<ul>
+<li><strong>Google Chrome se vendoriza y se ofrece como opción en el menú de arranque, no como checkbox dentro de Anaconda</strong> (decisión explícita del usuario, hallazgo 12). Se descarta la vía de <code>comps.xml</code>/grupo opcional porque la selección interactiva de paquetes de Anaconda solo es fiable en modo gráfico, y el único flujo que de verdad se probó end-to-end es texto (hallazgo 10) — añadir una dependencia de modo gráfico a estas alturas sería una decisión de arquitectura nueva, no una extensión menor. En su lugar, el menú de arranque pasa a tener 4 entradas, no 2: Automática / Automática + Chrome / Interactiva / Interactiva + Chrome — cada una apuntando a su propio kickstart, pero los 4 generados a partir del mismo manifiesto de paquetes (igual que automática/interactiva ya comparten fuente), añadiendo o no la línea <code>google-chrome-stable</code> según corresponda. El RPM de Chrome y su cierre de dependencias propio (<code>wget</code>, <code>xdg-utils</code>, <code>liberation-fonts</code>, <code>ca-certificates</code>, hallazgo 12) se vendorizan en el mismo repo <code>cutefish-el</code> combinado (misma decisión de "un solo repo" de más arriba), con el mismo patrón de NEVRA fijo y lock-file committeado que ya usa <code>vendor-artcraft-launcher.sh</code>.</li>
+</ul>
+<p>Queda a quien lo construya:</p>
+<ul>
+<li>Verificación de arranque UEFI (con OVMF) y, si es practicable, de Secure Boot.</li>
+<li>Recorte exacto del repo propio para la ISO (excluir SRPMS/debuginfo, que no aportan nada a un usuario final e infla el tamaño sin necesidad — ahorro medido: ~175 MB de los ~253 MB actuales).</li>
+<li>Branding mínimo (nombre en <code>os-release</code>, título del menú GRUB) — sigue sin decidirse, como ya anotaba el diseño maestro.</li>
+<li>Verificación final de impresión/i18n/tema ya instalados sobre el sistema resultante de esta ISO (no solo que la instalación termine sin errores).</li>
+</ul>
+</body>
+</html>
