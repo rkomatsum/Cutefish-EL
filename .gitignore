@@ -11,5 +11,8 @@ build/manifests/epel-vendor.dnf-stderr.log
 # Log de stderr de la consulta NVRA (podman run rpm -qp) de vendor-artcraft-launcher.sh — se regenera en cada corrida
 build/manifests/artcraft-launcher.nvra-stderr.log
 
+# Log de stderr de la consulta NVRA (podman run rpm -qp) de vendor-google-chrome.sh — se regenera en cada corrida
+build/manifests/google-chrome-stable.nvra-stderr.log
+
 # Workspace de Subagent-Driven Development (ledger, briefs, reportes) — scratch por plan
 .superpowers/
