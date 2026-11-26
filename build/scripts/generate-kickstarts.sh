@@ -96,7 +96,10 @@ generate() {
         printf '\n'
         printf '%s\n' '%packages'
         printf '%s\n' '@core'
-        cat "${MANIFEST}"
+        # `$a\` appends a newline only if the manifest's last line lacks
+        # one, so the google-chrome-stable line below can never be glued
+        # onto the last package name (deferred Task 6 minor).
+        sed -e '$a\' "${MANIFEST}"
         if [[ "${chrome}" == "yes" ]]; then
             printf '%s\n' 'google-chrome-stable'
         fi
