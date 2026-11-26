@@ -46,7 +46,11 @@
 #      signed with it, replacing whatever signature it shipped with.
 #      SRPMS/ is intentionally left untouched -- the task scope is the
 #      binary RPMs dnf actually installs.
-#   4. `createrepo_c build/repo-staging/` to produce repodata/.
+#   4. `createrepo_c build/repo-staging/` to produce repodata/, excluding
+#      SRPMS/ and *-debuginfo-*/*-debugsource-* at index time (Plan 3
+#      final-review fix: the ISO drops those files, so the signed index
+#      must not describe them), then assert the index lists exactly the
+#      staged binary, non-debug RPMs.
 #   5. Detached-sign repodata/repomd.xml with `gpg --detach-sign --armor`,
 #      producing repodata/repomd.xml.asc. Note that `gpgcheck=1` alone only
 #      verifies individual *package* signatures at install time -- it does
@@ -154,8 +158,42 @@ EOF
         echo "==> Clearing any stale repodata/ left by build-rpm.sh'"'"'s scratch local-repo indexing (build/repo-staging/x86_64/repodata, created unsigned as a side effect of resolving BuildRequires during earlier task builds), so no leftover scratch index can ever survive into the signed repo" >&2
         rm -rf /work/repo-staging/x86_64/repodata /work/repo-staging/noarch/repodata
 
-        echo "==> Running createrepo_c on /work/repo-staging" >&2
-        createrepo_c /work/repo-staging
+        # SRPMS/ and *-debuginfo-*/*-debugsource-* are excluded at INDEX time
+        # (final-review fix): build-iso.sh physically drops exactly those
+        # files from the ISO-embedded copy of this repo, so indexing them
+        # here would ship a signed repomd.xml describing packages absent
+        # from the medium. Nothing installs them (no kickstart %packages or
+        # clean-room test selects them), so the canonical index simply
+        # never lists them. "SRPMS/*" and "*.src.rpm" are both given on
+        # purpose (belt-and-braces; both verified to match with this
+        # createrepo_c). The files themselves stay on disk.
+        echo "==> Running createrepo_c on /work/repo-staging (excluding SRPMS and debuginfo/debugsource)" >&2
+        createrepo_c -x "SRPMS/*" -x "*.src.rpm" -x "*-debuginfo-*" -x "*-debugsource-*" /work/repo-staging
+
+        echo "==> Verifying the index lists every binary RPM and no SRPM/debuginfo/debugsource" >&2
+        primary="$(ls /work/repo-staging/repodata/*-primary.xml.* | head -1)"
+        case "${primary}" in
+            *.zst) primary_cat=(zstd -dc) ;;
+            *.gz)  primary_cat=(zcat) ;;
+            *.xz)  primary_cat=(xzcat) ;;
+            *.bz2) primary_cat=(bzcat) ;;
+            *) echo "FATAL: unrecognised primary.xml compression: ${primary}" >&2; exit 1 ;;
+        esac
+        "${primary_cat[@]}" "${primary}" | grep -oE "<location href=\"[^\"]+\"" | sed -e "s/^<location href=\"//" -e "s/\"\$//" | sort > /tmp/indexed.txt
+        if grep -E "(^SRPMS/|\.src\.rpm\$|-debuginfo-|-debugsource-)" /tmp/indexed.txt; then
+            echo "FATAL: the lines above are SRPM/debuginfo/debugsource packages that were indexed despite the excludes" >&2
+            exit 1
+        fi
+        for f in "${rpms[@]}"; do
+            rel="${f#/work/repo-staging/}"
+            case "${rel}" in *-debuginfo-*|*-debugsource-*) continue ;; esac
+            echo "${rel}"
+        done | sort > /tmp/expected-indexed.txt
+        if ! diff -u /tmp/expected-indexed.txt /tmp/indexed.txt >&2; then
+            echo "FATAL: indexed package set differs from the staged binary (non-debug) RPM set (diff above)" >&2
+            exit 1
+        fi
+        echo "    OK: $(wc -l < /tmp/indexed.txt) binary RPM(s) indexed, 0 SRPM/debuginfo/debugsource entries" >&2
 
         echo "==> Detached-signing repodata/repomd.xml" >&2
         rm -f /work/repo-staging/repodata/repomd.xml.asc
