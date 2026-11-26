@@ -189,9 +189,12 @@ podman run --rm \
     bash -euc '
         set -euo pipefail
 
-        echo "==> Ensuring xorriso is installed" >&2
+        echo "==> Ensuring xorriso, mtools and dosfstools are installed" >&2
         if ! command -v xorriso >/dev/null 2>&1; then
             dnf -y install xorriso
+        fi
+        if ! command -v mcopy >/dev/null 2>&1 || ! command -v fsck.fat >/dev/null 2>&1; then
+            dnf -y install mtools dosfstools
         fi
 
         BASE_ISO="/iso-work/${BASE_ISO_BASENAME}"
@@ -217,6 +220,9 @@ podman run --rm \
         cp "${KS}/automatica.cfg" "${KS}/automatica-chrome.cfg" "${KS}/interactiva.cfg" "${KS}/interactiva-chrome.cfg" "${TREE}/ks/"
 
         echo "==> [5/6] Editing both grub.cfg files (adding 4 branded entries ahead of existing ones, fixing the shifted default index, leaving the volume label and every existing entry untouched)" >&2
+        # Keep the stock EFI grub.cfg: step 5b checks that the copy inside
+        # images/efiboot.img starts out identical to it.
+        cp "${TREE}/EFI/BOOT/grub.cfg" "${GRUB_TMP}/efi.stock.cfg"
         for pair in "boot/grub2/grub.cfg:${GRUB_TMP}/bios.txt" "EFI/BOOT/grub.cfg:${GRUB_TMP}/efi.txt"; do
             cfg_rel="${pair%%:*}"
             entries_file="${pair##*:}"
@@ -250,10 +256,112 @@ podman run --rm \
             esac
         done
 
-        echo "==> [6/6] Remastering with xorriso (exact recipe/order: -boot_image any replay BEFORE -map)" >&2
+        # Step 5b -- the grub.cfg inside the UEFI boot image. images/efiboot.img
+        # is a FAT image (BOOTX64.EFI shim, grubx64.efi, mmx64.efi, fonts,
+        # and its OWN EFI/BOOT/grub.cfg, byte-identical to the stock
+        # ISO9660-level one). It is used twice in the hybrid ISO: as the
+        # El Torito UEFI boot image (optical / -cdrom boot, where GRUB ends
+        # up reading the ISO9660 EFI/BOOT/grub.cfg edited above), and --
+        # via -append_partition in step 6 -- as the GPT EFI System Partition
+        # that UEFI firmware boots from when the ISO is written raw to a USB
+        # stick. In that case GRUB reads THIS FAT copy of grub.cfg, so left
+        # stock it shows the stock Rocky menu with no Cutefish-EL entries and no
+        # kickstart (verified with a real OVMF + USB-storage boot). Replace
+        # it with the already-edited ISO9660 EFI/BOOT/grub.cfg, in place,
+        # with mtools: the image size never changes (FAT allocates the extra
+        # cluster from its free space), and no other file in it is touched.
+        echo "==> [5b/6] Replacing EFI/BOOT/grub.cfg inside images/efiboot.img (the UEFI boot image / USB ESP) with the edited EFI/BOOT/grub.cfg" >&2
+        export MTOOLS_SKIP_CHECK=1
+        EFIBOOT="${TREE}/images/efiboot.img"
+        efiboot_size_before="$(stat -c %s "${EFIBOOT}")"
+        mcopy -n -i "${EFIBOOT}" ::/EFI/BOOT/grub.cfg "${GRUB_TMP}/efiboot.stock.cfg"
+        if ! cmp -s "${GRUB_TMP}/efiboot.stock.cfg" "${GRUB_TMP}/efi.stock.cfg"; then
+            echo "FATAL: EFI/BOOT/grub.cfg inside ${EFIBOOT} is not identical to the stock ISO9660 EFI/BOOT/grub.cfg -- refusing to overwrite it with the edited ISO9660 copy" >&2
+            exit 1
+        fi
+        efiboot_other_files_sum() {
+            local p
+            for p in ::/EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/grubx64.efi ::/EFI/BOOT/mmx64.efi ::/EFI/BOOT/fonts/unicode.pf2; do
+                printf "%s " "${p}"
+                mtype -i "${EFIBOOT}" "${p}" | sha256sum
+            done
+        }
+        efiboot_others_before="$(efiboot_other_files_sum)"
+        efiboot_mode="$(stat -c %a "${EFIBOOT}")"
+        chmod u+w "${EFIBOOT}"
+        mcopy -o -i "${EFIBOOT}" "${TREE}/EFI/BOOT/grub.cfg" ::/EFI/BOOT/grub.cfg
+        chmod "${efiboot_mode}" "${EFIBOOT}"
+        # Verify: same image size, filesystem clean, grub.cfg is now the
+        # edited one, every other boot file unchanged.
+        if [[ "$(stat -c %s "${EFIBOOT}")" -ne "${efiboot_size_before}" ]]; then
+            echo "FATAL: ${EFIBOOT} changed size (${efiboot_size_before} -> $(stat -c %s "${EFIBOOT}") bytes)" >&2
+            exit 1
+        fi
+        if ! fsck.fat -n "${EFIBOOT}" >&2; then
+            echo "FATAL: fsck.fat -n reports problems in ${EFIBOOT} after replacing grub.cfg" >&2
+            exit 1
+        fi
+        mcopy -n -i "${EFIBOOT}" ::/EFI/BOOT/grub.cfg "${GRUB_TMP}/efiboot.check.cfg"
+        if ! cmp -s "${GRUB_TMP}/efiboot.check.cfg" "${TREE}/EFI/BOOT/grub.cfg"; then
+            echo "FATAL: EFI/BOOT/grub.cfg read back from ${EFIBOOT} is not the edited ISO9660 EFI/BOOT/grub.cfg" >&2
+            exit 1
+        fi
+        if [[ "$(efiboot_other_files_sum)" != "${efiboot_others_before}" ]]; then
+            echo "FATAL: a file other than EFI/BOOT/grub.cfg changed inside ${EFIBOOT}" >&2
+            exit 1
+        fi
+        echo "    OK: images/efiboot.img grub.cfg replaced (size unchanged at ${efiboot_size_before} bytes, fsck.fat clean, shim/grub/mm/font unchanged)" >&2
+
+        # The GPT EFI System Partition ("Appended2") is NOT taken from the
+        # tree: `-boot_image any replay` re-creates it as
+        #   -append_partition 2 <ESP type GUID> --interval:imported_iso:<range>::<BASE_ISO>
+        # i.e. a raw byte copy of the partition inside the BASE ISO, so editing
+        # images/efiboot.img alone leaves the USB-boot ESP stock (verified:
+        # the appended partition kept the base ISO sha256, and an OVMF +
+        # USB boot still showed the stock Rocky menu). Overriding it AFTER the replay
+        # with the edited images/efiboot.img (same file, same size, same
+        # partition type) makes both copies identical again, as in the base
+        # ISO. 28732ac11ff8d211ba4b00a0c93ec93b is the EFI System Partition
+        # type GUID (C12A7328-F81F-11D2-BA4B-00A0C93EC93B) exactly as the
+        # replay reports it for the base ISO.
+        ESP_TYPE_GUID="28732ac11ff8d211ba4b00a0c93ec93b"
+
+        echo "==> [6/6] Remastering with xorriso (exact recipe/order: -boot_image any replay BEFORE -map; appended ESP re-sourced from the edited images/efiboot.img)" >&2
         mkdir -p "$(dirname "${OUT}")"
         rm -f "${OUT}"
-        xorriso -indev "${BASE_ISO}" -outdev "${OUT}" -boot_image any replay -map "${TREE}" / -compliance no_emul_toc -commit
+        xorriso -indev "${BASE_ISO}" -outdev "${OUT}" -boot_image any replay -append_partition 2 "${ESP_TYPE_GUID}" "${EFIBOOT}" -map "${TREE}" / -compliance no_emul_toc -commit
+
+        echo "==> Verifying the OUTPUT ISO: the El Torito UEFI image and the appended GPT ESP are both the edited images/efiboot.img" >&2
+        efiboot_sha="$(sha256sum "${EFIBOOT}" | cut -d" " -f1)"
+        efiboot_blocks2k="$(( $(stat -c %s "${EFIBOOT}") / 2048 ))"
+        efiboot_lba="$(xorriso -indev "${OUT}" -find /images/efiboot.img -exec report_lba 2>/dev/null | awk -F, "/images\/efiboot.img/ {gsub(/ /,\"\",\$2); print \$2}")"
+        sysarea="$(xorriso -indev "${OUT}" -report_el_torito plain -report_system_area plain 2>/dev/null)"
+        eltorito_uefi_lba="$(awk "\$1==\"El\" && \$3==\"boot\" && \$7==\"UEFI\" {print \$NF}" <<<"${sysarea}")"
+        esp_start="$(awk "\$1==\"GPT\" && \$2==\"start\" && \$6==\"2\" {print \$7}" <<<"${sysarea}")"
+        esp_size="$(awk "\$1==\"GPT\" && \$2==\"start\" && \$6==\"2\" {print \$8}" <<<"${sysarea}")"
+        esp_type="$(awk "\$1==\"GPT\" && \$2==\"type\" && \$5==\"2\" {print \$6}" <<<"${sysarea}")"
+        if [[ -z "${efiboot_lba}" || -z "${esp_start}" || -z "${esp_size}" ]]; then
+            echo "FATAL: could not locate images/efiboot.img (lba=\"${efiboot_lba}\") or GPT partition 2 (start=\"${esp_start}\" size=\"${esp_size}\") in ${OUT}" >&2
+            exit 1
+        fi
+        if [[ "${eltorito_uefi_lba}" != "${efiboot_lba}" ]]; then
+            echo "FATAL: the El Torito UEFI boot entry (LBA \"${eltorito_uefi_lba}\") does not point at /images/efiboot.img (LBA ${efiboot_lba})" >&2
+            exit 1
+        fi
+        if [[ "${esp_type}" != "${ESP_TYPE_GUID}" || "${esp_size}" -ne "$(( efiboot_blocks2k * 4 ))" ]]; then
+            echo "FATAL: GPT partition 2 of ${OUT} is not an ESP of efiboot.img size (type ${esp_type}, ${esp_size} sectors)" >&2
+            exit 1
+        fi
+        eltorito_efi_sha="$(dd if="${OUT}" bs=2048 skip="${efiboot_lba}" count="${efiboot_blocks2k}" status=none | sha256sum | cut -d" " -f1)"
+        esp_sha="$(dd if="${OUT}" bs=512 skip="${esp_start}" count="${esp_size}" status=none | sha256sum | cut -d" " -f1)"
+        echo "    edited images/efiboot.img: ${efiboot_sha}" >&2
+        echo "    El Torito UEFI image @2k-LBA ${efiboot_lba}: ${eltorito_efi_sha}" >&2
+        echo "    GPT ESP (Appended2) @512-LBA ${esp_start}: ${esp_sha}" >&2
+        if [[ "${eltorito_efi_sha}" != "${efiboot_sha}" || "${esp_sha}" != "${efiboot_sha}" ]]; then
+            echo "FATAL: the output ISO does not carry the edited images/efiboot.img in both UEFI boot locations" >&2
+            exit 1
+        fi
+        echo "    OK: both UEFI boot copies are the edited images/efiboot.img" >&2
 
         echo "==> Verifying the OUTPUT ISO: boot record" >&2
         BOOT_RECORD_LINE="$(xorriso -indev "${OUT}" -report_system_area plain 2>&1 | grep -i "Boot record" | head -1)"
