@@ -58,6 +58,60 @@ EXPECTED_SHA256="d1e2336969eb47d2a72ddb503bee1bb866ef6a7ea6fc8a955bc1e9792c97a4d
 # package.
 DOWNLOAD_DEST="${REPO_STAGING}/${BASENAME}"
 
+# Skip-if-already-staged (final-review fix): the URL above always serves
+# whatever Google currently calls "stable", so re-downloading on every run
+# would make this script (and build-iso-all.sh) fail within days of the pin
+# even though the copy already staged here is still exactly the pinned
+# build. If the pinned NVRA is already staged AND its bytes still hash to
+# EXPECTED_SHA256, there is nothing to do.
+#
+# Caveat on "its bytes": sign-repo.sh later runs `rpm --resign` on every
+# staged RPM, which rewrites the signature header in place and therefore
+# changes the file's SHA-256. So the cheap integrity check below accepts the
+# staged file if EITHER (a) its whole-file SHA-256 is the pinned one (staged
+# but not yet re-signed), or (b) its rpm header+payload digests -- which
+# --resign does not touch -- match those of the pinned build, pinned below
+# as EXPECTED_SHA256HEADER / EXPECTED_PAYLOAD_DIGEST (read from the original
+# Google-signed RPM whose whole-file SHA-256 is EXPECTED_SHA256).
+PINNED_NVRA="google-chrome-stable-158.0.8127.88-1.x86_64"
+EXPECTED_SHA256HEADER="46681b21ae72fc001958f65968d093ce680b40f608c6bfbe432ac3d5a1107531"
+EXPECTED_PAYLOAD_DIGEST="6c6e05b99b26a1e3b52cfb46e85e1fd70b7d9d52c629f5a5b33a8349fb3e3ad8"
+PINNED_DEST="${REPO_STAGING}/${PINNED_NVRA}.rpm"
+
+if [[ -f "${PINNED_DEST}" ]]; then
+    echo "==> Pinned build already staged at ${PINNED_DEST}; verifying it instead of re-downloading"
+    STAGED_SHA256="$(sha256sum "${PINNED_DEST}" | awk '{print $1}')"
+    if [[ "${STAGED_SHA256}" == "${EXPECTED_SHA256}" ]]; then
+        echo "    OK: whole-file SHA-256 matches the pin (${STAGED_SHA256}) -- skipping download."
+        echo "==> Done."
+        echo "==> Staged RPM: ${PINNED_DEST}"
+        exit 0
+    fi
+    if ! STAGED_DIGESTS="$(podman run --rm -v "${BUILD_DIR}:/work:Z" "${IMAGE}" \
+        rpm -qp --nosignature --nodigest --qf '%{NEVRA} %{SHA256HEADER} %{PAYLOADDIGEST}' \
+        "/work/repo-staging/x86_64/${PINNED_NVRA}.rpm" 2>"${NVRA_STDERR_LOG}")"; then
+        # Unreadable/corrupt staged file: treat as "does not match" (below),
+        # i.e. remove it and re-download, rather than failing the build.
+        echo "    WARNING: could not read the staged RPM's header (corrupt or not an RPM?); stderr:" >&2
+        cat "${NVRA_STDERR_LOG}" >&2
+        STAGED_DIGESTS="UNREADABLE"
+    fi
+    EXPECTED_DIGESTS="${PINNED_NVRA} ${EXPECTED_SHA256HEADER} ${EXPECTED_PAYLOAD_DIGEST}"
+    if [[ "${STAGED_DIGESTS}" == "${EXPECTED_DIGESTS}" ]]; then
+        echo "    OK: whole-file SHA-256 differs only because sign-repo.sh re-signed it;"
+        echo "        header/payload digests match the pinned build exactly:"
+        echo "        ${STAGED_DIGESTS}"
+        echo "    Skipping download."
+        echo "==> Done."
+        echo "==> Staged RPM: ${PINNED_DEST}"
+        exit 0
+    fi
+    echo "    WARNING: staged ${PINNED_DEST} does NOT match the pinned build -- removing it and re-downloading."
+    echo "        expected: ${EXPECTED_DIGESTS}"
+    echo "        actual:   ${STAGED_DIGESTS}"
+    rm -f "${PINNED_DEST}"
+fi
+
 echo "==> Downloading ${BASENAME}"
 echo "    from: ${RPM_URL}"
 if ! curl -fL --retry 3 --retry-delay 2 -o "${DOWNLOAD_DEST}.partial" "${RPM_URL}"; then
