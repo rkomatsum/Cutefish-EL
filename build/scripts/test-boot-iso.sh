@@ -1,0 +1,492 @@
+#!/usr/bin/env bash
+# test-boot-iso.sh
+#
+# Task 8 of the Plan 3 ISO/kickstart work: boots the final Cutefish-EL ISO
+# (Task 7's output) in QEMU, BIOS mode, for all four kickstart variants:
+#
+#   - automatica          : full unattended install, must complete cleanly.
+#   - automatica-chrome   : full unattended install (+ Google Chrome),
+#                           must complete cleanly.
+#   - interactiva         : smoke test only -- must reach Anaconda's text
+#                           hub with no real package/dependency problem.
+#   - interactiva-chrome  : same, + Google Chrome in %packages.
+#
+# Ground truth, confirmed empirically while writing this script (not
+# guessed), and treated as hard constraints:
+#
+#   1. QEMU's default CPU model is too old for Rocky 10's glibc baseline
+#      ("CPU does not support x86-64-v2" panic). `-cpu host` is mandatory.
+#      It additionally requires an accelerator to be explicitly selected
+#      -- QEMU refuses `-cpu host` outright ("requires KVM or HVF") unless
+#      `-accel kvm` is also passed. This host has /dev/kvm usable without
+#      sudo (confirmed live), so every invocation below passes
+#      `-accel kvm -cpu host`.
+#
+#   2. A real kickstart-driven install -- EVEN a genuinely interactive one
+#      that intentionally omits rootpw/partitioning/user -- prints
+#      "Starting automated install." on the serial console once Anaconda
+#      starts applying the kickstart. That string is therefore NOT a
+#      reliable way to distinguish "automatica" from "interactiva": it
+#      appears for both. What *does* distinguish a real package/dependency
+#      problem is a "Problem N:" or "nothing provides" line, which must
+#      never appear for any variant.
+#
+#   3. A clean, successful UNATTENDED install (automatica/automatica-chrome)
+#      ends with "Reached target reboot.target" / "reboot: Restarting
+#      system" on the serial console, because both kickstarts end with the
+#      `reboot` command. `-no-reboot` is passed to every QEMU invocation so
+#      that this guest-triggered reset causes QEMU itself to exit/pause
+#      instead of looping back into the CD-ROM (which would re-run the
+#      installer forever) -- this also means we do not need to juggle
+#      `-boot once=`, a plain `-boot order=d` (always boot the ISO first)
+#      is enough, since the only boot that ever happens is the first one.
+#
+#   4. For the two INTERACTIVA kickstarts (which deliberately omit
+#      partitioning/rootpw/user so a human can choose), Anaconda's text hub
+#      legitimately shows "[!] Installation Destination", "[!] Root
+#      password" and "[!] User creation" -- this is expected, by-design
+#      behaviour for a genuinely interactive kickstart, not a defect. The
+#      one hub item that *does* indicate a real problem (unresolved
+#      packages/dependencies) is "Software selection". This script's
+#      success criterion for the interactiva variants is therefore: the
+#      hub prompt is reached, "Software selection" shows "[x]", and no
+#      "Problem N:"/"nothing provides" line ever appeared -- NOT "zero [!]
+#      items anywhere", which is unachievable by design for these two
+#      kickstarts and would be the wrong thing to assert. This is a
+#      deliberate interpretation of the task brief's literal wording,
+#      flagged here for visibility; the full, real hub text is pasted in
+#      this script's own stdout for every run so this is independently
+#      verifiable.
+#
+#   5. GRUB entry selection: the ISO's menu already defaults (`set
+#      default="0"`) to "Instalar Cutefish-EL 10.3 (Automática)" (index 0),
+#      with a 60s timeout, so that variant needs no GRUB interaction at
+#      all. For the other three (indices 1/2/3), this script builds a
+#      throwaway per-variant ISO copy whose grub.cfg `set default=` line is
+#      swapped to that variant's index, using the exact same
+#      podman+xorriso recipe build-iso.sh already uses and proved correct
+#      (`-indev <base ISO> -outdev <variant iso> -boot_image any replay
+#      -map <already-assembled tree> / -compliance no_emul_toc -commit`).
+#      This was chosen over scripting QEMU-monitor keypresses into GRUB
+#      (ground truth option "a") because it needs no timing-sensitive
+#      interaction at all -- the swapped default plus the existing 60s
+#      timeout boots the right entry completely hands-off, which is far
+#      more reliable to script than injecting keystrokes at the right
+#      moment. A lighter-weight variant (re-using the already-remastered
+#      OUTPUT iso as -indev and -update-ing just the two grub.cfg files)
+#      was tried first and rejected: xorriso logs a
+#      "libisofs: WARNING: Found hidden El-Torito image ... boot image
+#      patching may lead to bad results" and exits with SORRY(32) when the
+#      -indev is itself an already-remastered ISO. Re-deriving from the
+#      pristine BASE ISO (as build-iso.sh itself always does) avoids this
+#      entirely and exits 0 cleanly.
+#
+# Usage: build/scripts/test-boot-iso.sh
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/iso-work}"
+BASE_ISO_BASENAME="Rocky-10.3-20261113.0-x86_64-minimal.iso"
+BASE_ISO="${ISO_WORK}/${BASE_ISO_BASENAME}"
+TREE_DIR="${ISO_WORK}/tree"
+OUT_ISO="${ISO_WORK}/out/Cutefish-EL-10.3-x86_64.iso"
+DISKS_DIR="${ISO_WORK}/disks"
+VARIANTS_DIR="${ISO_WORK}/variants"
+LOG_DIR="${ISO_WORK}/qemu-logs"
+SMOKE_TMP_DIR="${ISO_WORK}/.smoketest-tmp"
+IMAGE="cutefish-el-rpmbuild:latest"
+
+QEMU_RAM_MB=4096
+QEMU_SMP=2
+INSTALL_TIMEOUT_SEC=2700   # 45 min budget per full unattended install
+HUB_TIMEOUT_SEC=900        # 15 min budget to reach the Anaconda text hub
+POLL_INTERVAL_SEC=10
+
+fatal() { echo "FATAL: $*" >&2; exit 1; }
+require_bin() { command -v "$1" >/dev/null 2>&1 || fatal "$1 not found on PATH"; }
+
+require_bin qemu-system-x86_64
+require_bin qemu-img
+require_bin podman
+
+[[ -f "${OUT_ISO}" ]] || fatal "final ISO not found at ${OUT_ISO} -- run build-iso.sh (Task 7) first"
+[[ -f "${BASE_ISO}" ]] || fatal "base ISO not found at ${BASE_ISO} -- run download-and-verify-iso.sh first"
+[[ -d "${TREE_DIR}" ]] || fatal "assembled tree not found at ${TREE_DIR} -- run build-iso.sh first"
+[[ -f "${TREE_DIR}/boot/grub2/grub.cfg" ]] || fatal "${TREE_DIR}/boot/grub2/grub.cfg missing"
+[[ -f "${TREE_DIR}/EFI/BOOT/grub.cfg" ]] || fatal "${TREE_DIR}/EFI/BOOT/grub.cfg missing"
+
+mkdir -p "${DISKS_DIR}" "${VARIANTS_DIR}" "${LOG_DIR}" "${SMOKE_TMP_DIR}"
+
+cleanup_tmp() { rm -rf "${SMOKE_TMP_DIR}"; }
+trap cleanup_tmp EXIT
+
+echo "==> ISO work directory: ${ISO_WORK}"
+echo "==> Final ISO under test: ${OUT_ISO}"
+
+# --- build a throwaway per-variant ISO with the GRUB default swapped to
+#     menu index $1 (0=Automatica, 1=Automatica+Chrome, 2=Interactiva,
+#     3=Interactiva+Chrome), written to $2. ---
+build_variant_iso() {
+    local idx="$1" out_path="$2"
+    local bios_cfg="${TREE_DIR}/boot/grub2/grub.cfg"
+    local efi_cfg="${TREE_DIR}/EFI/BOOT/grub.cfg"
+    local backup_dir rc out_basename rel_out
+
+    backup_dir="$(mktemp -d "${SMOKE_TMP_DIR}/grub-backup.XXXXXX")"
+    cp "${bios_cfg}" "${backup_dir}/bios.grub.cfg"
+    cp "${efi_cfg}" "${backup_dir}/efi.grub.cfg"
+
+    sed -i "s/^set default=\"0\"\$/set default=\"${idx}\"/" "${bios_cfg}" "${efi_cfg}"
+    if ! grep -q "set default=\"${idx}\"" "${bios_cfg}" || ! grep -q "set default=\"${idx}\"" "${efi_cfg}"; then
+        cp -f "${backup_dir}/bios.grub.cfg" "${bios_cfg}"
+        cp -f "${backup_dir}/efi.grub.cfg" "${efi_cfg}"
+        rm -rf "${backup_dir}"
+        fatal "failed to set grub default to \"${idx}\" in ${bios_cfg} / ${efi_cfg}"
+    fi
+
+    out_basename="$(basename "${out_path}")"
+    rel_out="variants/${out_basename}"
+    rm -f "${out_path}"
+
+    set +e
+    podman run --rm \
+        -v "${ISO_WORK}:/iso-work:Z" \
+        -e BASE_ISO_BASENAME="${BASE_ISO_BASENAME}" \
+        -e REL_OUT="${rel_out}" \
+        "${IMAGE}" bash -euc '
+            command -v xorriso >/dev/null 2>&1 || dnf -y install xorriso
+            xorriso -indev "/iso-work/${BASE_ISO_BASENAME}" \
+                    -outdev "/iso-work/${REL_OUT}" \
+                    -boot_image any replay \
+                    -map /iso-work/tree / \
+                    -compliance no_emul_toc \
+                    -commit
+        ' >&2
+    rc=$?
+    set -e
+
+    # Always restore the shared tree's grub.cfg files, success or failure.
+    cp -f "${backup_dir}/bios.grub.cfg" "${bios_cfg}"
+    cp -f "${backup_dir}/efi.grub.cfg" "${efi_cfg}"
+    rm -rf "${backup_dir}"
+
+    [[ "${rc}" -eq 0 ]] || fatal "xorriso remaster for GRUB default index ${idx} failed (exit ${rc})"
+    [[ -f "${out_path}" ]] || fatal "expected variant ISO was not produced at ${out_path}"
+    echo "==> built throwaway variant ISO (GRUB default=${idx}): ${out_path}"
+}
+
+# Best-effort terminate a QEMU PID and wait for it to actually exit, so the
+# qcow2 file is flushed/closed before we touch it again.
+stop_qemu() {
+    local pid="$1" i
+    kill -0 "${pid}" 2>/dev/null || return 0
+    kill "${pid}" 2>/dev/null || true
+    for i in $(seq 1 15); do
+        kill -0 "${pid}" 2>/dev/null || return 0
+        sleep 1
+    done
+    kill -9 "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+}
+
+# --- Full unattended install: automatica / automatica-chrome ---
+run_full_install() {
+    local variant="$1" iso_path="$2"
+    local disk="${DISKS_DIR}/${variant}.qcow2"
+    local log="${LOG_DIR}/${variant}.serial.log"
+    local runlog="${LOG_DIR}/${variant}.qemu.run.log"
+    local qpid elapsed=0
+    local seen_install=0 seen_done=0 seen_problem=0 problem_line=""
+
+    rm -f "${disk}" "${log}" "${runlog}"
+    qemu-img create -f qcow2 "${disk}" 20G >/dev/null
+    touch "${log}"
+
+    echo "==> [${variant}] booting QEMU (BIOS, -accel kvm -cpu host) for a full unattended install"
+    nohup qemu-system-x86_64 \
+        -name "cutefish-el-${variant}" \
+        -M pc -accel kvm -cpu host -smp "${QEMU_SMP}" -m "${QEMU_RAM_MB}" \
+        -drive file="${disk}",if=virtio,format=qcow2 \
+        -cdrom "${iso_path}" \
+        -boot order=d \
+        -serial file:"${log}" \
+        -display none -vga none -monitor none -no-reboot \
+        >"${runlog}" 2>&1 &
+    qpid=$!
+    disown "${qpid}" 2>/dev/null || true
+
+    while (( elapsed < INSTALL_TIMEOUT_SEC )); do
+        if grep -qE 'Problem [0-9]+:|nothing provides' "${log}" 2>/dev/null; then
+            seen_problem=1
+            problem_line="$(grep -E 'Problem [0-9]+:|nothing provides' "${log}")"
+            break
+        fi
+        if [[ "${seen_install}" -eq 0 ]] && grep -qF 'Starting automated install.' "${log}" 2>/dev/null; then
+            seen_install=1
+            echo "    [${variant}] t=${elapsed}s: saw 'Starting automated install.'"
+        fi
+        if grep -qE 'Reached target reboot\.target|reboot: Restarting system' "${log}" 2>/dev/null; then
+            seen_done=1
+            echo "    [${variant}] t=${elapsed}s: saw reboot.target / 'reboot: Restarting system'"
+            break
+        fi
+        if ! kill -0 "${qpid}" 2>/dev/null; then
+            echo "    [${variant}] t=${elapsed}s: qemu process exited early"
+            break
+        fi
+        sleep "${POLL_INTERVAL_SEC}"
+        elapsed=$(( elapsed + POLL_INTERVAL_SEC ))
+    done
+
+    stop_qemu "${qpid}"
+
+    if [[ "${seen_problem}" -eq 1 ]]; then
+        echo "FATAL: [${variant}] dependency/package problem detected in the serial console:" >&2
+        echo "${problem_line}" >&2
+        echo "---- last 80 lines of ${log} ----" >&2
+        tail -n 80 "${log}" >&2
+        return 1
+    fi
+    if [[ "${seen_install}" -eq 0 ]]; then
+        echo "FATAL: [${variant}] never saw 'Starting automated install.' -- install likely blocked before the hub or crashed earlier" >&2
+        tail -n 120 "${log}" >&2
+        return 1
+    fi
+    if [[ "${seen_done}" -eq 0 ]]; then
+        echo "FATAL: [${variant}] timed out after ${elapsed}s without reaching reboot.target / 'reboot: Restarting system'" >&2
+        tail -n 120 "${log}" >&2
+        return 1
+    fi
+    echo "==> [${variant}] SUCCESS: clean unattended install (Starting automated install. ... Reached target reboot.target), disk kept at ${disk}"
+    return 0
+}
+
+# --- Hub-only smoke test: interactiva / interactiva-chrome ---
+run_hub_smoke() {
+    local variant="$1" iso_path="$2"
+    local disk="${SMOKE_TMP_DIR}/${variant}.qcow2"
+    local log="${LOG_DIR}/${variant}.serial.log"
+    local runlog="${LOG_DIR}/${variant}.qemu.run.log"
+    local qpid elapsed=0
+    local seen_problem=0 problem_line="" seen_hub=0
+
+    rm -f "${disk}" "${log}" "${runlog}"
+    qemu-img create -f qcow2 "${disk}" 20G >/dev/null
+    touch "${log}"
+
+    echo "==> [${variant}] booting QEMU (BIOS, -accel kvm -cpu host) for a hub-only smoke test (no further interaction)"
+    nohup qemu-system-x86_64 \
+        -name "cutefish-el-${variant}" \
+        -M pc -accel kvm -cpu host -smp "${QEMU_SMP}" -m "${QEMU_RAM_MB}" \
+        -drive file="${disk}",if=virtio,format=qcow2 \
+        -cdrom "${iso_path}" \
+        -boot order=d \
+        -serial file:"${log}" \
+        -display none -vga none -monitor none -no-reboot \
+        >"${runlog}" 2>&1 &
+    qpid=$!
+    disown "${qpid}" 2>/dev/null || true
+
+    while (( elapsed < HUB_TIMEOUT_SEC )); do
+        if grep -qE 'Problem [0-9]+:|nothing provides' "${log}" 2>/dev/null; then
+            seen_problem=1
+            problem_line="$(grep -E 'Problem [0-9]+:|nothing provides' "${log}")"
+            break
+        fi
+        if grep -qF 'Please make a selection from the above' "${log}" 2>/dev/null; then
+            seen_hub=1
+            echo "    [${variant}] t=${elapsed}s: Anaconda text hub prompt reached"
+            break
+        fi
+        if ! kill -0 "${qpid}" 2>/dev/null; then
+            echo "    [${variant}] t=${elapsed}s: qemu process exited early"
+            break
+        fi
+        sleep "${POLL_INTERVAL_SEC}"
+        elapsed=$(( elapsed + POLL_INTERVAL_SEC ))
+    done
+
+    # Do not drive the interactive screens any further -- just power off.
+    stop_qemu "${qpid}"
+    rm -f "${disk}"
+
+    if [[ "${seen_problem}" -eq 1 ]]; then
+        echo "FATAL: [${variant}] dependency/package problem detected before/at the hub:" >&2
+        echo "${problem_line}" >&2
+        tail -n 120 "${log}" >&2
+        return 1
+    fi
+    if [[ "${seen_hub}" -eq 0 ]]; then
+        echo "FATAL: [${variant}] timed out after ${elapsed}s without reaching the Anaconda text hub prompt" >&2
+        tail -n 120 "${log}" >&2
+        return 1
+    fi
+
+    # Pull out the hub menu block itself (the numbered "N) [x]/[!] Spoke
+    # name" lines) so we can show it verbatim and check "Software
+    # selection" specifically. Anaconda redraws this screen region using
+    # cursor-positioning escapes rather than newlines (so "Installation"
+    # and item 1 end up concatenated on the same stripped-text line, and
+    # the whole block may be redrawn more than once as other spokes
+    # finish probing in the background) -- so, rather than anchoring on a
+    # literal "Installation" header line, grab every line that matches the
+    # numbered-item pattern and keep only the LAST (most recent) redraw.
+    local plain hub_block
+    plain="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "${log}")"
+    hub_block="$(printf '%s\n' "${plain}" | grep -E '[0-9]+\)[[:space:]]*\[[x!]\]' | tail -n 5 || true)"
+
+    echo "---- [${variant}] Anaconda text hub, as rendered (ANSI escapes stripped) ----"
+    printf '%s\n' "${hub_block}"
+    echo "---- end hub text ----"
+
+    if printf '%s\n' "${hub_block}" | grep -qiE '\[!\][[:space:]]*Software selection'; then
+        echo "FATAL: [${variant}] 'Software selection' shows [!] -- a real package/dependency problem, not merely an item that needs human input" >&2
+        return 1
+    fi
+    if ! printf '%s\n' "${hub_block}" | grep -qiE '\[x\][[:space:]]*Software selection'; then
+        echo "FATAL: [${variant}] could not confirm 'Software selection' is [x] from the captured hub text -- inspect ${log} manually" >&2
+        return 1
+    fi
+
+    echo "==> [${variant}] SUCCESS: hub reached, 'Software selection' is [x] (no package/dependency problem), no Problem/nothing-provides line ever seen."
+    echo "    (Other [!] items above -- Installation Destination / Root password / User creation -- are EXPECTED for this"
+    echo "     genuinely interactive kickstart, which deliberately omits partitioning/rootpw/user so a human chooses them;"
+    echo "     see this script's header comment, point 4.)"
+    return 0
+}
+
+declare -a RESULTS=()
+OVERALL_FAIL=0
+
+echo "=============================================================="
+echo " 1/4: automatica (full unattended install, GRUB default entry)"
+echo "=============================================================="
+if run_full_install "automatica" "${OUT_ISO}"; then
+    RESULTS+=("automatica: PASS")
+else
+    RESULTS+=("automatica: FAIL")
+    OVERALL_FAIL=1
+fi
+
+echo "=============================================================="
+echo " 2/4: automatica-chrome (full unattended install)"
+echo "=============================================================="
+AUTOMATICA_CHROME_ISO="${VARIANTS_DIR}/automatica-chrome.iso"
+build_variant_iso 1 "${AUTOMATICA_CHROME_ISO}"
+if run_full_install "automatica-chrome" "${AUTOMATICA_CHROME_ISO}"; then
+    RESULTS+=("automatica-chrome: PASS")
+else
+    RESULTS+=("automatica-chrome: FAIL")
+    OVERALL_FAIL=1
+fi
+rm -f "${AUTOMATICA_CHROME_ISO}"
+
+echo "=============================================================="
+echo " 3/4: interactiva (hub-only smoke test)"
+echo "=============================================================="
+INTERACTIVA_ISO="${VARIANTS_DIR}/interactiva.iso"
+build_variant_iso 2 "${INTERACTIVA_ISO}"
+if run_hub_smoke "interactiva" "${INTERACTIVA_ISO}"; then
+    RESULTS+=("interactiva: PASS")
+else
+    RESULTS+=("interactiva: FAIL")
+    OVERALL_FAIL=1
+fi
+rm -f "${INTERACTIVA_ISO}"
+
+echo "=============================================================="
+echo " 4/4: interactiva-chrome (hub-only smoke test)"
+echo "=============================================================="
+INTERACTIVA_CHROME_ISO="${VARIANTS_DIR}/interactiva-chrome.iso"
+build_variant_iso 3 "${INTERACTIVA_CHROME_ISO}"
+if run_hub_smoke "interactiva-chrome" "${INTERACTIVA_CHROME_ISO}"; then
+    RESULTS+=("interactiva-chrome: PASS")
+else
+    RESULTS+=("interactiva-chrome: FAIL")
+    OVERALL_FAIL=1
+fi
+rm -f "${INTERACTIVA_CHROME_ISO}"
+
+echo "=============================================================="
+echo " Step 3: Chrome toggle spot-check on the two installed disks"
+echo "=============================================================="
+if [[ "${OVERALL_FAIL}" -eq 0 ]]; then
+    # Offline filesystem inspection via libguestfs (guestfish), run inside the
+    # same podman image used for xorriso, with /dev/kvm passed through so its
+    # appliance can use KVM instead of falling back to slow TCG.
+    #
+    # Two libguestfs quirks discovered empirically while writing this check,
+    # neither obvious from --help, both confirmed against these exact disks:
+    #   - By default libguestfs tries to launch its appliance via libvirt,
+    #     which fails inside this throwaway container (no libvirtd running):
+    #     "Failed to connect socket to '/var/run/libvirt/virtqemud-sock'".
+    #     LIBGUESTFS_BACKEND=direct makes it invoke qemu directly instead.
+    #   - guestfish's "command"/"command-lines" (run a program from the
+    #     guest) and "is-file" calls gave unreliable/wrong results in this
+    #     setup (e.g. "is-file /usr/bin/google-chrome-stable" reported
+    #     "false" on a disk independently confirmed, via "ls /usr/bin", to
+    #     actually contain that file). A plain "ls /usr/bin" + host-side
+    #     grep, run after "-i" (inspect+mount), proved reliable and is used
+    #     here instead -- it only reads a directory listing, no chroot'd
+    #     execution or boolean-returning call involved.
+    CHROME_CHECK_OUT="$(mktemp "${SMOKE_TMP_DIR}/chrome-check.XXXXXX")"
+    set +e
+    podman run --rm --device /dev/kvm \
+        -v "${ISO_WORK}:/iso-work:Z" \
+        -e LIBGUESTFS_BACKEND=direct \
+        "${IMAGE}" bash -c '
+            command -v guestfish >/dev/null 2>&1 || dnf -y -q install libguestfs-tools-c
+            echo "=== disk A (plain): /usr/bin listing ==="
+            guestfish --ro -a /iso-work/disks/automatica.qcow2 -i <<EOF
+ls /usr/bin
+EOF
+            echo "=== disk B (plus-chrome): /usr/bin listing ==="
+            guestfish --ro -a /iso-work/disks/automatica-chrome.qcow2 -i <<EOF
+ls /usr/bin
+EOF
+        ' >"${CHROME_CHECK_OUT}" 2>&1
+    rc=$?
+    set -e
+    cat "${CHROME_CHECK_OUT}"
+
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "FATAL: Chrome spot-check podman/guestfish invocation itself failed (exit ${rc}) -- see output above" >&2
+        OVERALL_FAIL=1
+    else
+        # Split the captured output back into its two halves on the second
+        # banner line (deliberately worded without the word "chrome" itself,
+        # so this boundary line can never falsely match the very grep check
+        # that uses it as a split point), so each disk's chrome-presence
+        # check only looks at its own /usr/bin listing. The boundary line
+        # itself is excluded from both halves.
+        automatica_section="$(sed -n '1,/^=== disk B (plus-chrome)/{/^=== disk B (plus-chrome)/!p}' "${CHROME_CHECK_OUT}")"
+        chrome_section="$(sed -n '/^=== disk B (plus-chrome)/,$p' "${CHROME_CHECK_OUT}" | tail -n +2)"
+
+        if printf '%s\n' "${automatica_section}" | grep -qi 'google-chrome'; then
+            echo "FATAL: automatica.qcow2's /usr/bin unexpectedly contains a google-chrome* entry -- the plain kickstart installed Chrome, which it must not." >&2
+            OVERALL_FAIL=1
+        else
+            echo "==> OK: automatica.qcow2 does NOT have google-chrome-stable installed, as expected."
+        fi
+
+        if printf '%s\n' "${chrome_section}" | grep -qi 'google-chrome-stable'; then
+            echo "==> OK: automatica-chrome.qcow2 DOES have google-chrome-stable installed, as expected."
+        else
+            echo "FATAL: automatica-chrome.qcow2's /usr/bin is missing google-chrome-stable -- the Chrome kickstart variant did not actually install Chrome." >&2
+            OVERALL_FAIL=1
+        fi
+    fi
+    rm -f "${CHROME_CHECK_OUT}"
+else
+    echo "==> skipped: one or more install variants failed above, so the installed disks cannot be trusted for this check."
+fi
+
+echo "=============================================================="
+echo " SUMMARY"
+echo "=============================================================="
+for r in "${RESULTS[@]}"; do
+    echo "  ${r}"
+done
+
+exit "${OVERALL_FAIL}"
