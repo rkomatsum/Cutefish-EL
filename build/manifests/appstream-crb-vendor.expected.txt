@@ -122,7 +122,6 @@ hplip-libs-3.26.6-1.el10_2.3.x86_64
 hwdata-0.379-10.10.el10.noarch
 inih-58-3.el10.x86_64
 inih-cpp-58-3.el10.x86_64
-intel-vpl-gpu-rt-26.1.6-1.el10_3.x86_64
 intel-vsc-firmware-20261026-23.5.el10_2.noarch
 ipp-usb-0.9.27-7.el10_2.4.x86_64
 iso-codes-4.16.0-6.el10.noarch
@@ -131,7 +130,6 @@ jbig2dec-libs-0.20-7.el10.x86_64
 jbigkit-libs-2.1-31.el10.x86_64
 json-c-0.18-3.el10.x86_64
 json-glib-1.8.0-5.el10.x86_64
-jxl-pixbuf-loader-0.10.4-1.el10_1.x86_64
 kbd-2.6.4-8.el10_2.x86_64
 kbd-legacy-2.6.4-8.el10_2.noarch
 kbd-misc-2.6.4-8.el10_2.noarch
@@ -219,11 +217,10 @@ libgomp-14.4.1-5.el10_3.x86_64
 libgpg-error-1.50-2.el10.x86_64
 libgphoto2-2.5.30-10.el10.x86_64
 libgs-10.02.1-16.el10_2.3.x86_64
-libgsf-1.14.53-2.el10.x86_64
+libgsf-1.14.53-2.el10_3.1.x86_64
 libgudev-238-7.el10.x86_64
 libgusb-0.4.9-4.el10.x86_64
 libgxps-0.3.2-11.el10.x86_64
-libheif-ffmpeg-1.23.7-1.el10_3.x86_64
 libicu-74.2-5.el10_0.x86_64
 libidn2-2.3.7-3.el10.x86_64
 libieee1284-0.2.11-46.el10.x86_64
@@ -235,7 +232,7 @@ libksba-1.6.7-2.el10.x86_64
 liblc3-1.1.3-1.el10.x86_64
 libldac-2.0.2.3-17.el10.x86_64
 libldb-4.24.5-101.el10.x86_64
-liblerc-4.0.0-8.el10.x86_64
+liblerc-4.3.0-1.el10_3.x86_64
 libmount-2.40.2-24.el10_3.24.x86_64
 libmtp-1.1.19-10.el10.x86_64
 libnghttp2-1.68.0-6.el10.x86_64
@@ -251,7 +248,7 @@ libppd-2.0.0-10.el10.x86_64
 libproxy-0.5.5-4.el10.x86_64
 libpsl-0.21.5-6.el10.x86_64
 libpwquality-1.4.5-13.el10.x86_64
-librabbitmq-0.14.0-3.el10_3.1.x86_64
+librabbitmq-0.14.0-3.el10_3.2.x86_64
 librsvg2-2.57.1-9.el10_3.10.x86_64
 libsamplerate-0.2.2-10.el10.x86_64
 libsane-airscan-0.99.27-14.el10.x86_64
@@ -467,7 +464,7 @@ xcb-util-image-0.4.1-7.el10.x86_64
 xcb-util-keysyms-0.4.1-7.el10.x86_64
 xcb-util-renderutil-0.3.10-7.el10.x86_64
 xcb-util-wm-0.4.2-7.el10.x86_64
-xdg-desktop-portal-1.20.0-2.el10.x86_64
+xdg-desktop-portal-1.20.0-2.el10_3.3.x86_64
 xdg-desktop-portal-gtk-1.15.3-1.el10.x86_64
 xdg-utils-1.2.0-4.el10.noarch
 xkbcomp-1.4.7-3.el10.x86_64

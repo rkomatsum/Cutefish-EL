@@ -59,7 +59,15 @@
 #   3. Enable baseos/appstream/crb (already on by default in the image)
 #      plus one throwaway local repo pointing at file:///work/repo-staging
 #      (gpgcheck=0 -- scratch resolution only, Task 4 does the real signed
-#      repo check) so the 20 seed names actually resolve.
+#      repo check) so the 20 seed names actually resolve. epel and extras
+#      are explicitly DISABLED for the step-4 transaction (--disablerepo)
+#      -- this script computes the AppStream/CRB gap specifically, and
+#      vendor-epel-runtime.sh already computes the EPEL-only gap as its
+#      own separate closure; leaving epel/extras enabled here would let
+#      the resolver silently satisfy some dependency from epel instead of
+#      appstream/crb, blending the two closures with no record of which
+#      repo actually provided which RPM (the same provenance ambiguity
+#      vendor-epel-runtime.sh already avoids by dropping --resolve).
 #   4. Resolve against a genuinely empty installroot (see method above).
 #   5. For every RPM the transaction downloaded: if its name is in the
 #      local-origin set, discard it (already staged, would just
@@ -231,14 +239,26 @@ else
             echo "    (${#seed_names[@]} seed name(s): ${seed_names[*]})" >&2
 
             echo "==> Step 3/8: enabling the throwaway local-staging repo and refreshing its scratch repodata" >&2
-            # baseos/appstream/crb (and epel/extras) are already enabled by
-            # default in this image. The local-staging repo below is added
-            # so the 20 seed names that are NOT on baseos/appstream/crb
-            # (this projects own cutefish-* packages, artcraft-launcher,
-            # the already-staged EPEL closure, google-chrome-stable) can
-            # still resolve during the empty-installroot transaction below.
+            # baseos/appstream/crb are already enabled by default in this
+            # image. The local-staging repo below is added so the 20 seed
+            # names that are NOT on baseos/appstream/crb (this projects own
+            # cutefish-* packages, artcraft-launcher, the already-staged
+            # EPEL closure, google-chrome-stable) can still resolve during
+            # the empty-installroot transaction below.
             # gpgcheck=0 here is deliberate: this is scratch resolution
             # only, not the final signed-repo check (that is Task 4s job).
+            #
+            # epel and extras are deliberately DISABLED for the step-4
+            # transaction below (see --disablerepo there): this script
+            # computes the AppStream/CRB gap specifically, and
+            # vendor-epel-runtime.sh already computes and vendors the
+            # EPEL-only gap as its own, separate closure (deliberately
+            # WITHOUT --resolve, for the same reason -- see that scripts
+            # own header). Leaving epel/extras enabled here would let the
+            # resolver silently satisfy some dependency from epel instead
+            # of from appstream/crb, blending the two closures under the
+            # name "AppStream/CRB vendor" with no record of which repo
+            # actually provided which RPM.
             cat > /etc/yum.repos.d/local-staging.repo <<EOF
 [local-staging]
 name=Cutefish-EL local staging (scratch, unsigned -- Task 4 redoes this properly)
@@ -268,7 +288,9 @@ EOF
                 exit 1
             fi
 
-            dnf --installroot="${EMPTY_ROOT}" --releasever=10 install -y --downloadonly \
+            dnf --installroot="${EMPTY_ROOT}" --releasever=10 \
+                --disablerepo=epel --disablerepo=extras \
+                install -y --downloadonly \
                 --downloaddir="${DL_DIR}" "${seed_names[@]}" >/tmp/install.out 2>/tmp/install.stderr
             check_dnf_stderr /tmp/install.stderr "empty-installroot --downloadonly transaction"
             cat /tmp/install.out >&2
