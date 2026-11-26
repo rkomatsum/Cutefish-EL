@@ -430,51 +430,97 @@ if [[ "${OVERALL_FAIL}" -eq 0 ]]; then
     #     grep, run after "-i" (inspect+mount), proved reliable and is used
     #     here instead -- it only reads a directory listing, no chroot'd
     #     execution or boolean-returning call involved.
+    #
+    # Two more things hardened after code review, both guarding against a
+    # SILENT false "OK" if the FIRST guestfish call (disk A, the "must NOT
+    # contain Chrome" direction) fails/errors:
+    #   - The container script runs under "set -euo pipefail", so a failing
+    #     guestfish call (or a failing command substitution assigning its
+    #     output) aborts the container script immediately with a nonzero
+    #     exit, which the host-side "rc" check below already treats as
+    #     FATAL -- it can no longer silently fall through to the second
+    #     guestfish call and have the final "rc" reflect only that second
+    #     call's (unrelated) success.
+    #   - Each disk's "ls /usr/bin" output is sanity-checked, inside the
+    #     container, to contain "bash" (a binary that must always exist in
+    #     any real Linux /usr/bin) before being trusted at all. An empty or
+    #     garbage listing -- e.g. from a transient mount/inspect failure --
+    #     would otherwise contain no "google-chrome" substring either, and
+    #     would previously have been (wrongly) reported as "Chrome absent,
+    #     as expected" for disk A.
     CHROME_CHECK_OUT="$(mktemp "${SMOKE_TMP_DIR}/chrome-check.XXXXXX")"
     set +e
     podman run --rm --device /dev/kvm \
         -v "${ISO_WORK}:/iso-work:Z" \
         -e LIBGUESTFS_BACKEND=direct \
-        "${IMAGE}" bash -c '
+        "${IMAGE}" bash -euo pipefail -c '
             command -v guestfish >/dev/null 2>&1 || dnf -y -q install libguestfs-tools-c
+
+            LISTING_A="$(guestfish --ro -a /iso-work/disks/automatica.qcow2 -i <<EOF
+ls /usr/bin
+EOF
+)"
+            echo "RC_A=$?"
             echo "=== disk A (plain): /usr/bin listing ==="
-            guestfish --ro -a /iso-work/disks/automatica.qcow2 -i <<EOF
+            printf "%s\n" "${LISTING_A}"
+            printf "%s\n" "${LISTING_A}" | grep -qx "bash" || {
+                echo "SANITY-FAIL: disk A (automatica.qcow2) /usr/bin listing does not contain the always-present \"bash\" binary -- treating this as an unreliable/empty listing, NOT as real evidence Chrome is absent." >&2
+                exit 1
+            }
+
+            LISTING_B="$(guestfish --ro -a /iso-work/disks/automatica-chrome.qcow2 -i <<EOF
 ls /usr/bin
 EOF
+)"
+            echo "RC_B=$?"
             echo "=== disk B (plus-chrome): /usr/bin listing ==="
-            guestfish --ro -a /iso-work/disks/automatica-chrome.qcow2 -i <<EOF
-ls /usr/bin
-EOF
+            printf "%s\n" "${LISTING_B}"
+            printf "%s\n" "${LISTING_B}" | grep -qx "bash" || {
+                echo "SANITY-FAIL: disk B (automatica-chrome.qcow2) /usr/bin listing does not contain the always-present \"bash\" binary -- treating this as an unreliable/empty listing." >&2
+                exit 1
+            }
         ' >"${CHROME_CHECK_OUT}" 2>&1
     rc=$?
     set -e
     cat "${CHROME_CHECK_OUT}"
 
     if [[ "${rc}" -ne 0 ]]; then
-        echo "FATAL: Chrome spot-check podman/guestfish invocation itself failed (exit ${rc}) -- see output above" >&2
+        echo "FATAL: Chrome spot-check podman/guestfish invocation itself failed (exit ${rc}) -- see output above (either a real guestfish error or a SANITY-FAIL on an implausible /usr/bin listing; either way the disk(s) cannot be trusted)" >&2
         OVERALL_FAIL=1
     else
         # Split the captured output back into its two halves on the second
-        # banner line (deliberately worded without the word "chrome" itself,
-        # so this boundary line can never falsely match the very grep check
-        # that uses it as a split point), so each disk's chrome-presence
-        # check only looks at its own /usr/bin listing. The boundary line
-        # itself is excluded from both halves.
+        # banner line, so each disk's chrome-presence check only looks at
+        # its own /usr/bin listing. The boundary line itself is excluded
+        # from both halves. (Note: this banner line's own text still
+        # contains the substring "chrome" -- e.g. "plus-chrome" -- it just
+        # never contains "google-chrome", which is the only substring the
+        # checks below actually grep for, so it cannot self-match them.)
         automatica_section="$(sed -n '1,/^=== disk B (plus-chrome)/{/^=== disk B (plus-chrome)/!p}' "${CHROME_CHECK_OUT}")"
         chrome_section="$(sed -n '/^=== disk B (plus-chrome)/,$p' "${CHROME_CHECK_OUT}" | tail -n +2)"
 
-        if printf '%s\n' "${automatica_section}" | grep -qi 'google-chrome'; then
-            echo "FATAL: automatica.qcow2's /usr/bin unexpectedly contains a google-chrome* entry -- the plain kickstart installed Chrome, which it must not." >&2
+        # Defense in depth: re-assert the same "plausible listing" sanity
+        # check here at the orchestrating layer too, not just inside the
+        # container, in case the two were ever split to disagree.
+        if ! printf '%s\n' "${automatica_section}" | grep -qx 'bash'; then
+            echo "FATAL: automatica.qcow2's captured /usr/bin section (host-side) does not contain \"bash\" -- refusing to trust this as real evidence of Chrome's absence." >&2
+            OVERALL_FAIL=1
+        elif ! printf '%s\n' "${chrome_section}" | grep -qx 'bash'; then
+            echo "FATAL: automatica-chrome.qcow2's captured /usr/bin section (host-side) does not contain \"bash\" -- refusing to trust this listing." >&2
             OVERALL_FAIL=1
         else
-            echo "==> OK: automatica.qcow2 does NOT have google-chrome-stable installed, as expected."
-        fi
+            if printf '%s\n' "${automatica_section}" | grep -qi 'google-chrome'; then
+                echo "FATAL: automatica.qcow2's /usr/bin unexpectedly contains a google-chrome* entry -- the plain kickstart installed Chrome, which it must not." >&2
+                OVERALL_FAIL=1
+            else
+                echo "==> OK: automatica.qcow2 does NOT have google-chrome-stable installed, as expected."
+            fi
 
-        if printf '%s\n' "${chrome_section}" | grep -qi 'google-chrome-stable'; then
-            echo "==> OK: automatica-chrome.qcow2 DOES have google-chrome-stable installed, as expected."
-        else
-            echo "FATAL: automatica-chrome.qcow2's /usr/bin is missing google-chrome-stable -- the Chrome kickstart variant did not actually install Chrome." >&2
-            OVERALL_FAIL=1
+            if printf '%s\n' "${chrome_section}" | grep -qi 'google-chrome-stable'; then
+                echo "==> OK: automatica-chrome.qcow2 DOES have google-chrome-stable installed, as expected."
+            else
+                echo "FATAL: automatica-chrome.qcow2's /usr/bin is missing google-chrome-stable -- the Chrome kickstart variant did not actually install Chrome." >&2
+                OVERALL_FAIL=1
+            fi
         fi
     fi
     rm -f "${CHROME_CHECK_OUT}"
