@@ -50,27 +50,7 @@ BUILD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CLEANROOM_IMAGE="docker.io/library/rockylinux:10.3"
 CONTAINER_NAME="cutefish-el-cleanroom-$$-${RANDOM}"
 
-PACKAGES=(
-    cutefish-toolkit
-    cutefish-framework
-    cutefish-core
-    cutefish-compositor
-    cutefish-filemanager
-    cutefish-settings
-    xdg-desktop-portal-cutefish
-    cutefish-icons
-    cutefish-wallpapers
-    mactahoe-gtk-theme
-    mactahoe-icon-theme
-    sddm
-    cutefish-el-defaults
-    artcraft-launcher
-    firefox
-    cups
-    cups-filters
-    ghostscript
-    hplip
-)
+mapfile -t PACKAGES < "${BUILD_DIR}/manifests/cutefish-el-packages.txt"
 
 cleanup() {
     podman rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
