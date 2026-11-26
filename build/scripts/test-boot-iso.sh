@@ -58,28 +58,37 @@
 #      this script's own stdout for every run so this is independently
 #      verifiable.
 #
-#   5. GRUB entry selection: the ISO's menu already defaults (`set
-#      default="0"`) to "Instalar Cutefish-EL 10.3 (Automática)" (index 0),
-#      with a 60s timeout, so that variant needs no GRUB interaction at
-#      all. For the other three (indices 1/2/3), this script builds a
-#      throwaway per-variant ISO copy whose grub.cfg `set default=` line is
-#      swapped to that variant's index, using the exact same
-#      podman+xorriso recipe build-iso.sh already uses and proved correct
-#      (`-indev <base ISO> -outdev <variant iso> -boot_image any replay
-#      -map <already-assembled tree> / -compliance no_emul_toc -commit`).
+#   5. GRUB entry selection + serial console (rewritten in the Plan 3
+#      final-review fix wave). The shipped ISO's menu defaults to
+#      "Interactiva" (index 2, project-owner decision -- an unattended
+#      timeout must never wipe disks) and its four entries pass only
+#      `console=tty0` (so a real PC's monitor shows the installer). This
+#      script needs, for EACH of the four variants, (a) that variant's entry
+#      as the GRUB default, and (b) `console=ttyS0,115200n8` on its kernel
+#      line, so Anaconda's output reaches the `-serial file:` log watched
+#      below. So ALL FOUR variants -- symmetrically, no special case for
+#      whichever entry the shipped ISO happens to default to -- get a
+#      throwaway per-variant ISO (build_variant_iso) built with the exact
+#      same podman+xorriso recipe build-iso.sh uses (`-indev <base ISO>
+#      -outdev <variant iso> -boot_image any replay -map <assembled tree> /
+#      ... -compliance no_emul_toc -commit`), plus two extra `-map`s that
+#      overlay patched COPIES of boot/grub2/grub.cfg and EFI/BOOT/grub.cfg
+#      (a later -map of a single file replaces that path in the image;
+#      verified). The shared assembled tree is never modified, so there is
+#      nothing to restore if this script is interrupted. Each variant ISO's
+#      grub.cfg files are extracted back out and checked before booting.
 #      This was chosen over scripting QEMU-monitor keypresses into GRUB
-#      (ground truth option "a") because it needs no timing-sensitive
-#      interaction at all -- the swapped default plus the existing 60s
-#      timeout boots the right entry completely hands-off, which is far
-#      more reliable to script than injecting keystrokes at the right
-#      moment. A lighter-weight variant (re-using the already-remastered
-#      OUTPUT iso as -indev and -update-ing just the two grub.cfg files)
-#      was tried first and rejected: xorriso logs a
-#      "libisofs: WARNING: Found hidden El-Torito image ... boot image
-#      patching may lead to bad results" and exits with SORRY(32) when the
-#      -indev is itself an already-remastered ISO. Re-deriving from the
-#      pristine BASE ISO (as build-iso.sh itself always does) avoids this
-#      entirely and exits 0 cleanly.
+#      because the swapped default plus the existing 60s timeout boots the
+#      right entry completely hands-off. Re-deriving from the pristine BASE
+#      ISO (as build-iso.sh does) matters: using the already-remastered
+#      output ISO as -indev makes xorriso warn about a hidden El-Torito
+#      image and exit SORRY(32).
+#
+#      Installed-system side effect, relied on by test-second-boot.sh:
+#      Anaconda carries `console=` arguments over to the installed system's
+#      bootloader, so disks/automatica.qcow2 also logs to ttyS0 on its own
+#      boots. That comes only from this test harness's per-variant copy;
+#      a system installed from the shipped ISO does not get it.
 #
 # Usage: build/scripts/test-boot-iso.sh
 set -euo pipefail
@@ -122,28 +131,33 @@ cleanup_tmp() { rm -rf "${SMOKE_TMP_DIR}"; }
 trap cleanup_tmp EXIT
 
 echo "==> ISO work directory: ${ISO_WORK}"
-echo "==> Final ISO under test: ${OUT_ISO}"
+echo "==> Final ISO under test: ${OUT_ISO} (each variant boots a throwaway copy derived from its assembled tree; see header point 5)"
 
-# --- build a throwaway per-variant ISO with the GRUB default swapped to
-#     menu index $1 (0=Automatica, 1=Automatica+Chrome, 2=Interactiva,
-#     3=Interactiva+Chrome), written to $2. ---
+# --- build a throwaway per-variant ISO: GRUB default swapped to menu index
+#     $1 (0=Automatica, 1=Automatica+Chrome, 2=Interactiva,
+#     3=Interactiva+Chrome) and `console=ttyS0,115200n8` appended to the
+#     kernel line of the entry whose kickstart is /ks/$2.cfg, written to $3.
+#     See header point 5. ---
 build_variant_iso() {
-    local idx="$1" out_path="$2"
-    local bios_cfg="${TREE_DIR}/boot/grub2/grub.cfg"
-    local efi_cfg="${TREE_DIR}/EFI/BOOT/grub.cfg"
-    local backup_dir rc out_basename rel_out
+    local idx="$1" ks_name="$2" out_path="$3"
+    local work rel_work out_basename rel_out rc f n_serial default_line
 
-    backup_dir="$(mktemp -d "${SMOKE_TMP_DIR}/grub-backup.XXXXXX")"
-    cp "${bios_cfg}" "${backup_dir}/bios.grub.cfg"
-    cp "${efi_cfg}" "${backup_dir}/efi.grub.cfg"
+    work="$(mktemp -d "${SMOKE_TMP_DIR}/variant-${ks_name}.XXXXXX")"
+    rel_work="${work#"${ISO_WORK}/"}"
+    cp "${TREE_DIR}/boot/grub2/grub.cfg" "${work}/bios.grub.cfg"
+    cp "${TREE_DIR}/EFI/BOOT/grub.cfg" "${work}/efi.grub.cfg"
 
-    sed -i "s/^set default=\"0\"\$/set default=\"${idx}\"/" "${bios_cfg}" "${efi_cfg}"
-    if ! grep -q "set default=\"${idx}\"" "${bios_cfg}" || ! grep -q "set default=\"${idx}\"" "${efi_cfg}"; then
-        cp -f "${backup_dir}/bios.grub.cfg" "${bios_cfg}"
-        cp -f "${backup_dir}/efi.grub.cfg" "${efi_cfg}"
-        rm -rf "${backup_dir}"
-        fatal "failed to set grub default to \"${idx}\" in ${bios_cfg} / ${efi_cfg}"
-    fi
+    for f in "${work}/bios.grub.cfg" "${work}/efi.grub.cfg"; do
+        sed -i -e "s/^set default=\"[0-9]*\"\$/set default=\"${idx}\"/" \
+               -e "/inst\.ks=.*\/ks\/${ks_name}\.cfg /s/\$/ console=ttyS0,115200n8/" "${f}"
+        grep -qx "set default=\"${idx}\"" "${f}" \
+            || fatal "failed to set grub default to \"${idx}\" in ${f}"
+        n_serial="$(grep -c "/ks/${ks_name}\.cfg .*console=ttyS0,115200n8\$" "${f}" || true)"
+        [[ "${n_serial}" -eq 1 ]] \
+            || fatal "expected exactly 1 kernel line for /ks/${ks_name}.cfg with console=ttyS0 appended in ${f}, found ${n_serial}"
+        [[ "$(grep -c "console=ttyS0" "${f}")" -eq 1 ]] \
+            || fatal "${f}: console=ttyS0 appears on more than the one entry under test"
+    done
 
     out_basename="$(basename "${out_path}")"
     rel_out="variants/${out_basename}"
@@ -154,26 +168,38 @@ build_variant_iso() {
         -v "${ISO_WORK}:/iso-work:Z" \
         -e BASE_ISO_BASENAME="${BASE_ISO_BASENAME}" \
         -e REL_OUT="${rel_out}" \
+        -e REL_WORK="${rel_work}" \
         "${IMAGE}" bash -euc '
             command -v xorriso >/dev/null 2>&1 || dnf -y install xorriso
             xorriso -indev "/iso-work/${BASE_ISO_BASENAME}" \
                     -outdev "/iso-work/${REL_OUT}" \
                     -boot_image any replay \
                     -map /iso-work/tree / \
+                    -map "/iso-work/${REL_WORK}/bios.grub.cfg" /boot/grub2/grub.cfg \
+                    -map "/iso-work/${REL_WORK}/efi.grub.cfg" /EFI/BOOT/grub.cfg \
                     -compliance no_emul_toc \
                     -commit
+            # Read both grub.cfg files back out of the produced image so the
+            # host can check the overlay really landed.
+            xorriso -osirrox on -indev "/iso-work/${REL_OUT}" \
+                    -extract /boot/grub2/grub.cfg "/iso-work/${REL_WORK}/check.bios.grub.cfg" \
+                    -extract /EFI/BOOT/grub.cfg "/iso-work/${REL_WORK}/check.efi.grub.cfg"
         ' >&2
     rc=$?
     set -e
 
-    # Always restore the shared tree's grub.cfg files, success or failure.
-    cp -f "${backup_dir}/bios.grub.cfg" "${bios_cfg}"
-    cp -f "${backup_dir}/efi.grub.cfg" "${efi_cfg}"
-    rm -rf "${backup_dir}"
-
-    [[ "${rc}" -eq 0 ]] || fatal "xorriso remaster for GRUB default index ${idx} failed (exit ${rc})"
+    [[ "${rc}" -eq 0 ]] || fatal "xorriso remaster for variant ${ks_name} (GRUB default index ${idx}) failed (exit ${rc})"
     [[ -f "${out_path}" ]] || fatal "expected variant ISO was not produced at ${out_path}"
-    echo "==> built throwaway variant ISO (GRUB default=${idx}): ${out_path}"
+    cmp -s "${work}/bios.grub.cfg" "${work}/check.bios.grub.cfg" \
+        || fatal "variant ISO ${out_path}: boot/grub2/grub.cfg inside the image is not the patched copy"
+    cmp -s "${work}/efi.grub.cfg" "${work}/check.efi.grub.cfg" \
+        || fatal "variant ISO ${out_path}: EFI/BOOT/grub.cfg inside the image is not the patched copy"
+    default_line="$(grep -m1 '^set default=' "${work}/check.bios.grub.cfg")"
+    echo "==> built throwaway variant ISO for ${ks_name}: ${out_path}"
+    echo "    in-image grub.cfg (BIOS and EFI identical to the patched copies): ${default_line}"
+    grep "/ks/${ks_name}\.cfg " "${work}/check.bios.grub.cfg" | sed 's/^[[:space:]]*/    BIOS kernel line: /'
+    grep "/ks/${ks_name}\.cfg " "${work}/check.efi.grub.cfg" | sed 's/^[[:space:]]*/    EFI  kernel line: /'
+    rm -rf "${work}"
 }
 
 # Best-effort terminate a QEMU PID and wait for it to actually exit, so the
@@ -359,54 +385,42 @@ run_hub_smoke() {
 declare -a RESULTS=()
 OVERALL_FAIL=0
 
-echo "=============================================================="
-echo " 1/4: automatica (full unattended install, GRUB default entry)"
-echo "=============================================================="
-if run_full_install "automatica" "${OUT_ISO}"; then
-    RESULTS+=("automatica: PASS")
-else
-    RESULTS+=("automatica: FAIL")
-    OVERALL_FAIL=1
-fi
-
-echo "=============================================================="
-echo " 2/4: automatica-chrome (full unattended install)"
-echo "=============================================================="
-AUTOMATICA_CHROME_ISO="${VARIANTS_DIR}/automatica-chrome.iso"
-build_variant_iso 1 "${AUTOMATICA_CHROME_ISO}"
-if run_full_install "automatica-chrome" "${AUTOMATICA_CHROME_ISO}"; then
-    RESULTS+=("automatica-chrome: PASS")
-else
-    RESULTS+=("automatica-chrome: FAIL")
-    OVERALL_FAIL=1
-fi
-rm -f "${AUTOMATICA_CHROME_ISO}"
-
-echo "=============================================================="
-echo " 3/4: interactiva (hub-only smoke test)"
-echo "=============================================================="
-INTERACTIVA_ISO="${VARIANTS_DIR}/interactiva.iso"
-build_variant_iso 2 "${INTERACTIVA_ISO}"
-if run_hub_smoke "interactiva" "${INTERACTIVA_ISO}"; then
-    RESULTS+=("interactiva: PASS")
-else
-    RESULTS+=("interactiva: FAIL")
-    OVERALL_FAIL=1
-fi
-rm -f "${INTERACTIVA_ISO}"
-
-echo "=============================================================="
-echo " 4/4: interactiva-chrome (hub-only smoke test)"
-echo "=============================================================="
-INTERACTIVA_CHROME_ISO="${VARIANTS_DIR}/interactiva-chrome.iso"
-build_variant_iso 3 "${INTERACTIVA_CHROME_ISO}"
-if run_hub_smoke "interactiva-chrome" "${INTERACTIVA_CHROME_ISO}"; then
-    RESULTS+=("interactiva-chrome: PASS")
-else
-    RESULTS+=("interactiva-chrome: FAIL")
-    OVERALL_FAIL=1
-fi
-rm -f "${INTERACTIVA_CHROME_ISO}"
+# All four variants get the same treatment (header point 5): a throwaway
+# per-variant ISO with that variant's entry as the GRUB default and the
+# serial console on its kernel line. Order is the GRUB menu order.
+#   name                 GRUB index   test kind
+VARIANTS=(
+    "automatica          0            full"
+    "automatica-chrome   1            full"
+    "interactiva         2            hub"
+    "interactiva-chrome  3            hub"
+)
+n=0
+for spec in "${VARIANTS[@]}"; do
+    read -r v_name v_idx v_kind <<<"${spec}"
+    n=$((n+1))
+    echo "=============================================================="
+    if [[ "${v_kind}" == "full" ]]; then
+        echo " ${n}/4: ${v_name} (full unattended install, GRUB index ${v_idx})"
+    else
+        echo " ${n}/4: ${v_name} (hub-only smoke test, GRUB index ${v_idx})"
+    fi
+    echo "=============================================================="
+    v_iso="${VARIANTS_DIR}/${v_name}.iso"
+    build_variant_iso "${v_idx}" "${v_name}" "${v_iso}"
+    if [[ "${v_kind}" == "full" ]]; then
+        if run_full_install "${v_name}" "${v_iso}"; then v_ok=1; else v_ok=0; fi
+    else
+        if run_hub_smoke "${v_name}" "${v_iso}"; then v_ok=1; else v_ok=0; fi
+    fi
+    if [[ "${v_ok}" -eq 1 ]]; then
+        RESULTS+=("${v_name}: PASS")
+    else
+        RESULTS+=("${v_name}: FAIL")
+        OVERALL_FAIL=1
+    fi
+    rm -f "${v_iso}"
+done
 
 echo "=============================================================="
 echo " Step 3: Chrome toggle spot-check on the two installed disks"

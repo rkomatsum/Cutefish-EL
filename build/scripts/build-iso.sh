@@ -42,9 +42,33 @@
 # entry this script added. That is a silent default-boot regression, not
 # a "do not touch existing entries" violation (the line edited is outside
 # every menuentry block, and no entry's content changes), so this script
-# also rewrites `set default="1"` to `set default="0"` in both files, to
-# default-boot into this project's own first new entry (Automática)
-# instead of an unintended, shifted Rocky entry.
+# also rewrites `set default="1"` to `set default="2"` in both files, so
+# the default is Interactiva (index 2) rather than an unintended, shifted
+# Rocky entry.
+#
+# Why Interactiva (index 2) and NOT Automática (index 0) -- a project-owner
+# decision from the final whole-branch review: the Automática kickstarts
+# run `zerombr` + `clearpart --all --initlabel` + `autopart` with no
+# confirmation, so making them the timeout default would mean that anyone
+# who boots this medium and walks away for 60 seconds gets EVERY disk in
+# the machine silently wiped. Interactiva stops at Anaconda's hub and asks
+# for the destination disk, so an unattended timeout is harmless. The four
+# entries keep their fixed order (0 = Automática, 1 = Automática + Google
+# Chrome, 2 = Interactiva, 3 = Interactiva + Google Chrome, then Rocky's own
+# entries); only the index the countdown falls into changes.
+#
+# Kernel command line of the four entries (final-review fixes):
+#   - `inst.ks=hd:LABEL=<volid>:/ks/<name>.cfg`, not `inst.ks=cdrom:...`.
+#     dracut's `cdrom:` handler waits for an optical drive, which never
+#     appears when this hybrid ISO is dd'd to a USB stick; locating the
+#     kickstart by filesystem label (exactly like `inst.stage2=hd:LABEL=`
+#     already does) works for DVD and USB alike.
+#   - only `console=tty0` (the screen). The original spike also passed
+#     `console=ttyS0,115200n8`, which -- being LAST -- made the serial port
+#     the primary console and hid Anaconda's prompts/progress on a real PC's
+#     monitor. The QEMU test scripts (test-boot-iso.sh, test-boot-uefi.sh)
+#     add `console=ttyS0,115200n8` back only in their own throwaway
+#     per-variant ISO copies, so the shipped ISO stays clean.
 #
 # Usage: build/scripts/build-iso.sh
 # Run from anywhere; paths are resolved relative to this script's location
@@ -129,19 +153,19 @@ write_entries() {
     local out="$1" linux_cmd="$2" initrd_cmd="$3"
     cat > "${out}" <<EOF
 menuentry 'Instalar Cutefish-EL 10.3 (Automática)' --class fedora --class gnu-linux --class gnu --class os {
-${TAB}${linux_cmd} /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=${EXPECTED_VOLID} inst.ks=cdrom:/ks/automatica.cfg console=tty0 console=ttyS0,115200n8
+${TAB}${linux_cmd} /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=${EXPECTED_VOLID} inst.ks=hd:LABEL=${EXPECTED_VOLID}:/ks/automatica.cfg console=tty0
 ${TAB}${initrd_cmd} /images/pxeboot/initrd.img
 }
 menuentry 'Instalar Cutefish-EL 10.3 (Automática + Google Chrome)' --class fedora --class gnu-linux --class gnu --class os {
-${TAB}${linux_cmd} /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=${EXPECTED_VOLID} inst.ks=cdrom:/ks/automatica-chrome.cfg console=tty0 console=ttyS0,115200n8
+${TAB}${linux_cmd} /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=${EXPECTED_VOLID} inst.ks=hd:LABEL=${EXPECTED_VOLID}:/ks/automatica-chrome.cfg console=tty0
 ${TAB}${initrd_cmd} /images/pxeboot/initrd.img
 }
 menuentry 'Instalar Cutefish-EL 10.3 (Interactiva)' --class fedora --class gnu-linux --class gnu --class os {
-${TAB}${linux_cmd} /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=${EXPECTED_VOLID} inst.ks=cdrom:/ks/interactiva.cfg console=tty0 console=ttyS0,115200n8
+${TAB}${linux_cmd} /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=${EXPECTED_VOLID} inst.ks=hd:LABEL=${EXPECTED_VOLID}:/ks/interactiva.cfg console=tty0
 ${TAB}${initrd_cmd} /images/pxeboot/initrd.img
 }
 menuentry 'Instalar Cutefish-EL 10.3 (Interactiva + Google Chrome)' --class fedora --class gnu-linux --class gnu --class os {
-${TAB}${linux_cmd} /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=${EXPECTED_VOLID} inst.ks=cdrom:/ks/interactiva-chrome.cfg console=tty0 console=ttyS0,115200n8
+${TAB}${linux_cmd} /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=${EXPECTED_VOLID} inst.ks=hd:LABEL=${EXPECTED_VOLID}:/ks/interactiva-chrome.cfg console=tty0
 ${TAB}${initrd_cmd} /images/pxeboot/initrd.img
 }
 EOF
@@ -202,7 +226,28 @@ podman run --rm \
                 exit 1
             fi
             sed -i "/^### BEGIN \/etc\/grub.d\/10_linux ###\$/r ${entries_file}" "${cfg}"
-            sed -i "s/^set default=\"1\"\$/set default=\"0\"/" "${cfg}"
+            sed -i "s/^set default=\"1\"\$/set default=\"2\"/" "${cfg}"
+            # Hard-fail assertions on the edited file (see header comment):
+            # default is Interactiva (index 2), every branded entry finds its
+            # kickstart by LABEL (USB-safe), and none forces a serial console.
+            if ! grep -qx "set default=\"2\"" "${cfg}"; then
+                echo "FATAL: ${cfg} does not end up with set default=\"2\" (Interactiva) -- the base grub.cfg default line was not the expected set default=\"1\"" >&2
+                exit 1
+            fi
+            if [[ "$(grep -c "inst.ks=hd:LABEL=${EXPECTED_VOLID}:/ks/" "${cfg}")" -ne 4 ]]; then
+                echo "FATAL: ${cfg} does not contain exactly 4 inst.ks=hd:LABEL=${EXPECTED_VOLID}:/ks/ entries" >&2
+                exit 1
+            fi
+            if grep -q "inst.ks=cdrom:" "${cfg}" || grep "inst.ks=" "${cfg}" | grep -q "ttyS0"; then
+                echo "FATAL: ${cfg} still has an inst.ks=cdrom: entry or a branded entry forcing console=ttyS0" >&2
+                exit 1
+            fi
+            # menuentry order sanity: index 2 must be the plain Interactiva entry.
+            third_entry="$(grep "^menuentry " "${cfg}" | sed -n 3p)"
+            case "${third_entry}" in
+                *"(Interactiva)"*) ;;
+                *) echo "FATAL: ${cfg}: menu entry at index 2 is not Interactiva: ${third_entry}" >&2; exit 1 ;;
+            esac
         done
 
         echo "==> [6/6] Remastering with xorriso (exact recipe/order: -boot_image any replay BEFORE -map)" >&2

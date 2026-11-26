@@ -2,23 +2,35 @@
 # test-boot-uefi.sh
 #
 # Task 9 of the Plan 3 ISO/kickstart work: boots the final Cutefish-EL ISO
-# (Task 7's output) in QEMU under UEFI firmware (OVMF), using the DEFAULT
-# GRUB entry (index 0, "Automática" -- a full unattended install), through
-# to the same success markers Task 8 already established for the BIOS path.
+# (Task 7's output) in QEMU under UEFI firmware (OVMF), using the GRUB entry
+# at index 0, "Automática" -- a full unattended install -- through to the
+# same success markers Task 8 already established for the BIOS path.
 #
 # This closes the explicit gap the design doc flagged: the spike that led
 # to this plan only ever booted the ISO over BIOS. UEFI was expected to
 # work, because the same `xorriso -boot_image any replay` call that
 # produces the BIOS boot catalog also reproduces the EFI one atomically,
-# and `EFI/BOOT/grub.cfg` got the exact same `set default="0"` edit as
+# and `EFI/BOOT/grub.cfg` got the exact same entries/edits as
 # `boot/grub2/grub.cfg` in Task 7 -- but that was never empirically
 # confirmed until this script runs. Scope is deliberately narrower than
 # Task 8:
 #
-#   - Only the "Automática" variant (GRUB index 0, already the default per
-#     Task 7) is tested. No per-variant ISO remaster is needed here --
-#     unlike Task 8, which had to swap `set default=` for the other three
-#     entries, this script boots the real final ISO unmodified.
+#   - Only the "Automática" variant (GRUB index 0) is tested: it is the only
+#     variant with a full end-to-end install to verify, so it proves the
+#     whole UEFI path, and it is the same variant Task 8 proves over BIOS.
+#     Since the Plan 3 final-review fix wave the SHIPPED ISO defaults to
+#     "Interactiva" (index 2 -- an unattended timeout must never wipe
+#     disks) and its entries no longer force `console=ttyS0`, so this
+#     script -- exactly like test-boot-iso.sh -- boots a throwaway
+#     per-variant copy (build_variant_iso, same podman+xorriso recipe,
+#     shared assembled tree never modified) whose EFI/BOOT/grub.cfg
+#     defaults to index 0 and appends `console=ttyS0,115200n8` to the
+#     Automática kernel line so the serial log can be watched. Everything
+#     else in that copy -- EFI boot image, kernel, initrd, kickstarts, repo
+#     -- is the same assembled tree the shipped ISO is built from. It does
+#     NOT just assert the shipped default and boot whatever that is: that
+#     would silently turn this into "Interactiva over UEFI", which proves
+#     much less (no install).
 #   - The Chrome presence/absence check is NOT redone -- Task 8 already
 #     proved that once, over BIOS. This script only needs to prove the
 #     boot PATH itself (UEFI firmware -> GRUB -> kernel -> Anaconda ->
@@ -71,10 +83,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/iso-work}"
+BASE_ISO_BASENAME="Rocky-10.3-20261113.0-x86_64-minimal.iso"
+BASE_ISO="${ISO_WORK}/${BASE_ISO_BASENAME}"
 OUT_ISO="${ISO_WORK}/out/Cutefish-EL-10.3-x86_64.iso"
 TREE_DIR="${ISO_WORK}/tree"
 LOG_DIR="${ISO_WORK}/qemu-logs"
+VARIANTS_DIR="${ISO_WORK}/variants"
 UEFI_TMP_DIR="${ISO_WORK}/.uefitest-tmp"
+# build_variant_iso (copied verbatim from test-boot-iso.sh) keeps its
+# scratch files under this name.
+SMOKE_TMP_DIR="${UEFI_TMP_DIR}"
+IMAGE="cutefish-el-rpmbuild:latest"
 
 QEMU_RAM_MB=4096
 QEMU_SMP=2
@@ -86,9 +105,12 @@ require_bin() { command -v "$1" >/dev/null 2>&1 || fatal "$1 not found on PATH";
 
 require_bin qemu-system-x86_64
 require_bin qemu-img
+require_bin podman
 
 [[ -f "${OUT_ISO}" ]] || fatal "final ISO not found at ${OUT_ISO} -- run build-iso.sh (Task 7) first"
+[[ -f "${BASE_ISO}" ]] || fatal "base ISO not found at ${BASE_ISO} -- run download-and-verify-iso.sh first"
 [[ -f "${TREE_DIR}/EFI/BOOT/grub.cfg" ]] || fatal "${TREE_DIR}/EFI/BOOT/grub.cfg missing -- run build-iso.sh (Task 7) first"
+[[ -f "${TREE_DIR}/boot/grub2/grub.cfg" ]] || fatal "${TREE_DIR}/boot/grub2/grub.cfg missing -- run build-iso.sh (Task 7) first"
 
 # --- Detect a usable OVMF combined firmware image. ---
 # Candidate paths are real-world package locations for the *combined*
@@ -115,19 +137,90 @@ if [[ -z "${OVMF_PATH}" ]]; then
 fi
 echo "==> Using OVMF UEFI firmware: ${OVMF_PATH}"
 
-mkdir -p "${LOG_DIR}" "${UEFI_TMP_DIR}"
+mkdir -p "${LOG_DIR}" "${UEFI_TMP_DIR}" "${VARIANTS_DIR}"
 cleanup_tmp() { rm -rf "${UEFI_TMP_DIR}"; }
 trap cleanup_tmp EXIT
 
 echo "==> ISO work directory: ${ISO_WORK}"
 echo "==> Final ISO under test: ${OUT_ISO}"
 
-# Confirm the default GRUB entry really is the Automática one, same
-# invariant Task 8 relies on, so this script fails loudly instead of
-# quietly testing the wrong entry if that invariant ever regresses.
-if ! grep -q 'set default="0"' "${TREE_DIR}/EFI/BOOT/grub.cfg"; then
-    fatal "${TREE_DIR}/EFI/BOOT/grub.cfg does not set default=\"0\" -- the Automática entry is expected to be the GRUB default (Task 7); this script relies on that and does not swap the default itself"
-fi
+# Confirm index 0 of the EFI menu really is the Automática entry (the
+# fixed entry order build-iso.sh writes), so this script fails loudly
+# instead of quietly testing the wrong entry if that order ever regresses.
+first_entry="$(grep '^menuentry ' "${TREE_DIR}/EFI/BOOT/grub.cfg" | head -n1)"
+case "${first_entry}" in
+    *"(Automática)"*) echo "==> EFI menu index 0 is: ${first_entry}" ;;
+    *) fatal "${TREE_DIR}/EFI/BOOT/grub.cfg menu index 0 is not the Automática entry: ${first_entry}" ;;
+esac
+
+# --- build a throwaway per-variant ISO (verbatim copy of test-boot-iso.sh's
+#     function; see that script's header point 5). ---
+build_variant_iso() {
+    local idx="$1" ks_name="$2" out_path="$3"
+    local work rel_work out_basename rel_out rc f n_serial default_line
+
+    work="$(mktemp -d "${SMOKE_TMP_DIR}/variant-${ks_name}.XXXXXX")"
+    rel_work="${work#"${ISO_WORK}/"}"
+    cp "${TREE_DIR}/boot/grub2/grub.cfg" "${work}/bios.grub.cfg"
+    cp "${TREE_DIR}/EFI/BOOT/grub.cfg" "${work}/efi.grub.cfg"
+
+    for f in "${work}/bios.grub.cfg" "${work}/efi.grub.cfg"; do
+        sed -i -e "s/^set default=\"[0-9]*\"\$/set default=\"${idx}\"/" \
+               -e "/inst\.ks=.*\/ks\/${ks_name}\.cfg /s/\$/ console=ttyS0,115200n8/" "${f}"
+        grep -qx "set default=\"${idx}\"" "${f}" \
+            || fatal "failed to set grub default to \"${idx}\" in ${f}"
+        n_serial="$(grep -c "/ks/${ks_name}\.cfg .*console=ttyS0,115200n8\$" "${f}" || true)"
+        [[ "${n_serial}" -eq 1 ]] \
+            || fatal "expected exactly 1 kernel line for /ks/${ks_name}.cfg with console=ttyS0 appended in ${f}, found ${n_serial}"
+        [[ "$(grep -c "console=ttyS0" "${f}")" -eq 1 ]] \
+            || fatal "${f}: console=ttyS0 appears on more than the one entry under test"
+    done
+
+    out_basename="$(basename "${out_path}")"
+    rel_out="variants/${out_basename}"
+    rm -f "${out_path}"
+
+    set +e
+    podman run --rm \
+        -v "${ISO_WORK}:/iso-work:Z" \
+        -e BASE_ISO_BASENAME="${BASE_ISO_BASENAME}" \
+        -e REL_OUT="${rel_out}" \
+        -e REL_WORK="${rel_work}" \
+        "${IMAGE}" bash -euc '
+            command -v xorriso >/dev/null 2>&1 || dnf -y install xorriso
+            xorriso -indev "/iso-work/${BASE_ISO_BASENAME}" \
+                    -outdev "/iso-work/${REL_OUT}" \
+                    -boot_image any replay \
+                    -map /iso-work/tree / \
+                    -map "/iso-work/${REL_WORK}/bios.grub.cfg" /boot/grub2/grub.cfg \
+                    -map "/iso-work/${REL_WORK}/efi.grub.cfg" /EFI/BOOT/grub.cfg \
+                    -compliance no_emul_toc \
+                    -commit
+            # Read both grub.cfg files back out of the produced image so the
+            # host can check the overlay really landed.
+            xorriso -osirrox on -indev "/iso-work/${REL_OUT}" \
+                    -extract /boot/grub2/grub.cfg "/iso-work/${REL_WORK}/check.bios.grub.cfg" \
+                    -extract /EFI/BOOT/grub.cfg "/iso-work/${REL_WORK}/check.efi.grub.cfg"
+        ' >&2
+    rc=$?
+    set -e
+
+    [[ "${rc}" -eq 0 ]] || fatal "xorriso remaster for variant ${ks_name} (GRUB default index ${idx}) failed (exit ${rc})"
+    [[ -f "${out_path}" ]] || fatal "expected variant ISO was not produced at ${out_path}"
+    cmp -s "${work}/bios.grub.cfg" "${work}/check.bios.grub.cfg" \
+        || fatal "variant ISO ${out_path}: boot/grub2/grub.cfg inside the image is not the patched copy"
+    cmp -s "${work}/efi.grub.cfg" "${work}/check.efi.grub.cfg" \
+        || fatal "variant ISO ${out_path}: EFI/BOOT/grub.cfg inside the image is not the patched copy"
+    default_line="$(grep -m1 '^set default=' "${work}/check.bios.grub.cfg")"
+    echo "==> built throwaway variant ISO for ${ks_name}: ${out_path}"
+    echo "    in-image grub.cfg (BIOS and EFI identical to the patched copies): ${default_line}"
+    grep "/ks/${ks_name}\.cfg " "${work}/check.bios.grub.cfg" | sed 's/^[[:space:]]*/    BIOS kernel line: /'
+    grep "/ks/${ks_name}\.cfg " "${work}/check.efi.grub.cfg" | sed 's/^[[:space:]]*/    EFI  kernel line: /'
+    rm -rf "${work}"
+}
+
+UEFI_ISO="${VARIANTS_DIR}/uefi-automatica.iso"
+build_variant_iso 0 automatica "${UEFI_ISO}"
 
 # Best-effort terminate a QEMU PID and wait for it to actually exit.
 stop_qemu() {
@@ -156,14 +249,14 @@ run_uefi_full_install() {
     : > "${log}"
 
     echo "==> [${variant}] booting QEMU (UEFI/OVMF, -accel kvm -cpu host) for a full unattended install"
-    echo "    ISO: ${OUT_ISO}"
+    echo "    ISO: ${UEFI_ISO} (Automática-default + serial-console copy of ${OUT_ISO}'s assembled tree)"
     echo "    OVMF: ${OVMF_PATH}"
     nohup qemu-system-x86_64 \
         -name "cutefish-el-${variant}" \
         -M q35 -accel kvm -cpu host -smp "${QEMU_SMP}" -m "${QEMU_RAM_MB}" \
         -bios "${OVMF_PATH}" \
         -drive file="${disk}",if=virtio,format=qcow2 \
-        -cdrom "${OUT_ISO}" \
+        -cdrom "${UEFI_ISO}" \
         -boot order=d \
         -serial file:"${log}" \
         -display none -vga none -monitor none -no-reboot \
@@ -195,7 +288,7 @@ run_uefi_full_install() {
     done
 
     stop_qemu "${qpid}"
-    rm -f "${disk}"
+    rm -f "${disk}" "${UEFI_ISO}"
 
     if [[ "${seen_problem}" -eq 1 ]]; then
         echo "FATAL: [${variant}] dependency/package problem detected in the serial console:" >&2
@@ -219,7 +312,7 @@ run_uefi_full_install() {
 }
 
 echo "=============================================================="
-echo " UEFI/OVMF boot verification: automatica (full unattended install, GRUB default entry)"
+echo " UEFI/OVMF boot verification: automatica (full unattended install, GRUB index 0)"
 echo "=============================================================="
 if run_uefi_full_install; then
     echo "=============================================================="
