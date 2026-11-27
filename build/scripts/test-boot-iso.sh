@@ -7,8 +7,8 @@
 #   - automatica          : full unattended install, must complete cleanly.
 #   - automatica-chrome   : full unattended install (+ Google Chrome),
 #                           must complete cleanly.
-#   - interactiva         : smoke test only -- must reach Anaconda's text
-#                           hub with no real package/dependency problem.
+#   - interactiva         : smoke test only -- must render a real graphical
+#                           screen with no real package/dependency problem.
 #   - interactiva-chrome  : same, + Google Chrome in %packages.
 #
 # Ground truth, confirmed empirically while writing this script (not
@@ -22,14 +22,20 @@
 #      sudo (confirmed live), so every invocation below passes
 #      `-accel kvm -cpu host`.
 #
-#   2. A real kickstart-driven install -- EVEN a genuinely interactive one
-#      that intentionally omits rootpw/partitioning/user -- prints
-#      "Starting automated install." on the serial console once Anaconda
-#      starts applying the kickstart. That string is therefore NOT a
-#      reliable way to distinguish "automatica" from "interactiva": it
-#      appears for both. What *does* distinguish a real package/dependency
-#      problem is a "Problem N:" or "nothing provides" line, which must
-#      never appear for any variant.
+#   2. The kickstarts use `graphical` (not `text`, see generate-kickstarts.sh)
+#      since a real-world install showed the installer should be graphical,
+#      not text, and nothing in the base ISO required text mode. Anaconda's
+#      interactive screens move to their own virtual terminal (gnome-kiosk
+#      on VT6) and no longer print their own progress banners to the main
+#      tmux tab mirrored on the serial console -- the old "Starting
+#      automated install." marker this script used to key on no longer
+#      appears in EITHER mode. What still appears on the serial console in
+#      both modes, because it comes from the shared tmux "main" tab before
+#      the display backend takes over, is Anaconda's own startup banner
+#      ("anaconda X.Y.Z... for Rocky Linux ... started."), used below as
+#      the "installer actually started" marker. What *does* distinguish a
+#      real package/dependency problem is a "Problem N:" or "nothing
+#      provides" line, which must never appear for any variant.
 #
 #   3. A clean, successful UNATTENDED install (automatica/automatica-chrome)
 #      ends with "Reached target reboot.target" / "reboot: Restarting
@@ -42,21 +48,20 @@
 #      is enough, since the only boot that ever happens is the first one.
 #
 #   4. For the two INTERACTIVA kickstarts (which deliberately omit
-#      partitioning/rootpw/user so a human can choose), Anaconda's text hub
-#      legitimately shows "[!] Installation Destination", "[!] Root
-#      password" and "[!] User creation" -- this is expected, by-design
-#      behaviour for a genuinely interactive kickstart, not a defect. The
-#      one hub item that *does* indicate a real problem (unresolved
-#      packages/dependencies) is "Software selection". This script's
-#      success criterion for the interactiva variants is therefore: the
-#      hub prompt is reached, "Software selection" shows "[x]", and no
-#      "Problem N:"/"nothing provides" line ever appeared -- NOT "zero [!]
-#      items anywhere", which is unachievable by design for these two
-#      kickstarts and would be the wrong thing to assert. This is a
-#      deliberate interpretation of the task brief's literal wording,
-#      flagged here for visibility; the full, real hub text is pasted in
-#      this script's own stdout for every run so this is independently
-#      verifiable.
+#      partitioning/rootpw/user so a human can choose), there is no text
+#      hub to parse any more (point 2): the hub and its spokes render on
+#      gnome-kiosk's own virtual terminal, which the serial console cannot
+#      see. This script's success criterion for the interactiva variants is
+#      therefore: (a) no "Problem N:"/"nothing provides" line ever appeared
+#      on the serial console, and (b) a QEMU-monitor screendump taken after
+#      a generous fixed wait shows a real rendered graphical screen (many
+#      distinct colours, not a handful from a blank/text console) -- the
+#      same screendump+colour-heuristic technique test-second-boot.sh uses
+#      to confirm the installed system's SDDM greeter actually renders.
+#      This cannot independently confirm which specific spoke is showing,
+#      but a human-facing interactive kickstart has no further automatic
+#      progress to assert anyway; the PNG copy saved alongside each log is
+#      there for a human to look at directly.
 #
 #   5. GRUB entry selection + serial console (rewritten in the Plan 3
 #      final-review fix wave). The shipped ISO's menu defaults to
@@ -109,7 +114,6 @@ IMAGE="cutefish-el-rpmbuild:latest"
 QEMU_RAM_MB=4096
 QEMU_SMP=2
 INSTALL_TIMEOUT_SEC=2700   # 45 min budget per full unattended install
-HUB_TIMEOUT_SEC=900        # 15 min budget to reach the Anaconda text hub
 POLL_INTERVAL_SEC=10
 
 fatal() { echo "FATAL: $*" >&2; exit 1; }
@@ -127,8 +131,64 @@ require_bin podman
 
 mkdir -p "${DISKS_DIR}" "${VARIANTS_DIR}" "${LOG_DIR}" "${SMOKE_TMP_DIR}"
 
-cleanup_tmp() { rm -rf "${SMOKE_TMP_DIR}"; }
+# HMP monitor socket dir for screendumps (interactiva hub check, point 4).
+# Kept in a short /tmp path: unix socket paths must be < 108 bytes, which a
+# custom CUTEFISH_EL_ISO_WORK could exceed. Same technique as
+# test-second-boot.sh.
+MON_DIR="$(mktemp -d /tmp/cfel-mon.XXXXXX)"
+
+cleanup_tmp() { rm -rf "${SMOKE_TMP_DIR}" "${MON_DIR}"; }
 trap cleanup_tmp EXIT
+
+# Send HMP commands (one per argument) to a monitor socket.
+hmp() {
+    local sock="$1"; shift
+    python3 -I - "${sock}" "$@" <<'PYEOF'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.settimeout(10)
+time.sleep(0.5)
+try:
+    s.recv(65536)
+except socket.timeout:
+    pass
+for cmd in sys.argv[2:]:
+    s.sendall(cmd.encode() + b"\n")
+    time.sleep(3)
+    try:
+        s.recv(65536)
+    except socket.timeout:
+        pass
+s.close()
+PYEOF
+}
+
+# Analyse a PPM screendump for "does this look like a rendered graphical
+# screen" (many distinct colours) vs. a blank/text console (a handful).
+# Same heuristic and threshold as test-second-boot.sh.
+SCREEN_MIN_COLOURS=1000
+screendump_looks_graphical() {
+    local ppm="$1" stats n_colours black_pct
+    [[ -s "${ppm}" ]] || { echo "    no screendump captured at ${ppm}" >&2; return 1; }
+    stats="$(python3 -I - "${ppm}" <<'PYEOF'
+import re, sys
+data = open(sys.argv[1], "rb").read()
+m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)\s", data)
+assert m, "not a P6 ppm"
+w, h = int(m.group(1)), int(m.group(2))
+pix = data[m.end(): m.end() + w * h * 3]
+colours = set(pix[i:i + 3] for i in range(0, len(pix), 3))
+dark = sum(1 for i in range(0, len(pix), 3) if pix[i] < 16 and pix[i + 1] < 16 and pix[i + 2] < 16)
+print(f"width={w} height={h} distinct_colours={len(colours)} near_black_pct={100 * dark // (w * h)}")
+PYEOF
+)" || { echo "    screendump analysis failed" >&2; return 1; }
+    echo "    screendump: ${ppm} (${stats})"
+    n_colours="$(sed -n 's/.*distinct_colours=\([0-9]*\).*/\1/p' <<<"${stats}")"
+    black_pct="$(sed -n 's/.*near_black_pct=\([0-9]*\).*/\1/p' <<<"${stats}")"
+    [[ -n "${n_colours}" && -n "${black_pct}" ]] || { echo "    could not parse screendump stats" >&2; return 1; }
+    (( n_colours >= SCREEN_MIN_COLOURS && black_pct <= 90 ))
+}
 
 echo "==> ISO work directory: ${ISO_WORK}"
 echo "==> Final ISO under test: ${OUT_ISO} (each variant boots a throwaway copy derived from its assembled tree; see header point 5)"
@@ -222,6 +282,7 @@ run_full_install() {
     local disk="${DISKS_DIR}/${variant}.qcow2"
     local log="${LOG_DIR}/${variant}.serial.log"
     local runlog="${LOG_DIR}/${variant}.qemu.run.log"
+    local sock="${MON_DIR}/${variant}.mon.sock"
     local qpid elapsed=0
     local seen_install=0 seen_done=0 seen_problem=0 problem_line=""
 
@@ -229,7 +290,18 @@ run_full_install() {
     qemu-img create -f qcow2 "${disk}" 20G >/dev/null
     touch "${log}"
 
-    echo "==> [${variant}] booting QEMU (BIOS, -accel kvm -cpu host) for a full unattended install"
+    # -vga virtio (not -vga none): the graphical kickstart needs a real
+    # virtual GPU for gnome-kiosk/mutter to start against, same as any real
+    # PC this ISO targets. Confirmed empirically: with -vga none (no
+    # display device at all, which no real target hardware lacks), Wayland
+    # startup fails and Anaconda stops at an interactive "use RDP or text
+    # mode?" prompt -- even for this fully unattended kickstart -- because
+    # upstream Anaconda's automated-install check for that prompt only
+    # looks at whether text/cmdline mode was requested, not at why the
+    # display failed. Monitor socket kept for parity with run_hub_smoke,
+    # though no screendump is taken here (the reboot.target marker is
+    # sufficient evidence of success for the full-install variants).
+    echo "==> [${variant}] booting QEMU (BIOS, -accel kvm -cpu host, -vga virtio) for a full unattended install"
     nohup qemu-system-x86_64 \
         -name "cutefish-el-${variant}" \
         -M pc -accel kvm -cpu host -smp "${QEMU_SMP}" -m "${QEMU_RAM_MB}" \
@@ -237,7 +309,7 @@ run_full_install() {
         -cdrom "${iso_path}" \
         -boot order=d \
         -serial file:"${log}" \
-        -display none -vga none -monitor none -no-reboot \
+        -display none -vga virtio -monitor unix:"${sock}",server,nowait -no-reboot \
         >"${runlog}" 2>&1 &
     qpid=$!
     disown "${qpid}" 2>/dev/null || true
@@ -248,9 +320,9 @@ run_full_install() {
             problem_line="$(grep -E 'Problem [0-9]+:|nothing provides' "${log}")"
             break
         fi
-        if [[ "${seen_install}" -eq 0 ]] && grep -qF 'Starting automated install.' "${log}" 2>/dev/null; then
+        if [[ "${seen_install}" -eq 0 ]] && grep -qE 'anaconda [0-9].*started\.' "${log}" 2>/dev/null; then
             seen_install=1
-            echo "    [${variant}] t=${elapsed}s: saw 'Starting automated install.'"
+            echo "    [${variant}] t=${elapsed}s: saw Anaconda's startup banner"
         fi
         if grep -qE 'Reached target reboot\.target|reboot: Restarting system' "${log}" 2>/dev/null; then
             seen_done=1
@@ -275,7 +347,7 @@ run_full_install() {
         return 1
     fi
     if [[ "${seen_install}" -eq 0 ]]; then
-        echo "FATAL: [${variant}] never saw 'Starting automated install.' -- install likely blocked before the hub or crashed earlier" >&2
+        echo "FATAL: [${variant}] never saw Anaconda's startup banner -- install likely blocked before starting or crashed earlier" >&2
         tail -n 120 "${log}" >&2
         return 1
     fi
@@ -284,24 +356,33 @@ run_full_install() {
         tail -n 120 "${log}" >&2
         return 1
     fi
-    echo "==> [${variant}] SUCCESS: clean unattended install (Starting automated install. ... Reached target reboot.target), disk kept at ${disk}"
+    echo "==> [${variant}] SUCCESS: clean unattended install (Anaconda started ... Reached target reboot.target), disk kept at ${disk}"
     return 0
 }
 
-# --- Hub-only smoke test: interactiva / interactiva-chrome ---
+# --- Graphical-hub-only smoke test: interactiva / interactiva-chrome ---
+# No text hub to parse any more (header point 4) -- wait a fixed, generous
+# budget, then confirm via a QEMU-monitor screendump that a real graphical
+# screen rendered (the interactive spokes live on gnome-kiosk's own VT,
+# invisible to the serial console).
+HUB_SCREENDUMP_WAIT_SEC=240
+
 run_hub_smoke() {
     local variant="$1" iso_path="$2"
     local disk="${SMOKE_TMP_DIR}/${variant}.qcow2"
     local log="${LOG_DIR}/${variant}.serial.log"
     local runlog="${LOG_DIR}/${variant}.qemu.run.log"
+    local screen_ppm="${LOG_DIR}/${variant}.screen.ppm"
+    local screen_png="${LOG_DIR}/${variant}.screen.png"
+    local sock="${MON_DIR}/${variant}.mon.sock"
     local qpid elapsed=0
-    local seen_problem=0 problem_line="" seen_hub=0
+    local seen_problem=0 problem_line=""
 
-    rm -f "${disk}" "${log}" "${runlog}"
+    rm -f "${disk}" "${log}" "${runlog}" "${screen_ppm}" "${screen_png}"
     qemu-img create -f qcow2 "${disk}" 20G >/dev/null
     touch "${log}"
 
-    echo "==> [${variant}] booting QEMU (BIOS, -accel kvm -cpu host) for a hub-only smoke test (no further interaction)"
+    echo "==> [${variant}] booting QEMU (BIOS, -accel kvm -cpu host, -vga virtio) for a graphical-hub smoke test (no further interaction)"
     nohup qemu-system-x86_64 \
         -name "cutefish-el-${variant}" \
         -M pc -accel kvm -cpu host -smp "${QEMU_SMP}" -m "${QEMU_RAM_MB}" \
@@ -309,20 +390,20 @@ run_hub_smoke() {
         -cdrom "${iso_path}" \
         -boot order=d \
         -serial file:"${log}" \
-        -display none -vga none -monitor none -no-reboot \
+        -display none -vga virtio -monitor unix:"${sock}",server,nowait -no-reboot \
         >"${runlog}" 2>&1 &
     qpid=$!
     disown "${qpid}" 2>/dev/null || true
 
-    while (( elapsed < HUB_TIMEOUT_SEC )); do
+    # Still watch the serial console for a real dependency/package problem
+    # (point 2/4): those come from the shared tmux "log"/"shell" tabs,
+    # which keep working regardless of display mode. Give up early if QEMU
+    # itself exits (crash), otherwise just wait out the fixed budget --
+    # there is no text hub prompt to detect any more.
+    while (( elapsed < HUB_SCREENDUMP_WAIT_SEC )); do
         if grep -qE 'Problem [0-9]+:|nothing provides' "${log}" 2>/dev/null; then
             seen_problem=1
             problem_line="$(grep -E 'Problem [0-9]+:|nothing provides' "${log}")"
-            break
-        fi
-        if grep -qF 'Please make a selection from the above' "${log}" 2>/dev/null; then
-            seen_hub=1
-            echo "    [${variant}] t=${elapsed}s: Anaconda text hub prompt reached"
             break
         fi
         if ! kill -0 "${qpid}" 2>/dev/null; then
@@ -332,6 +413,14 @@ run_hub_smoke() {
         sleep "${POLL_INTERVAL_SEC}"
         elapsed=$(( elapsed + POLL_INTERVAL_SEC ))
     done
+
+    local qemu_alive=0
+    kill -0 "${qpid}" 2>/dev/null && qemu_alive=1
+
+    if [[ "${seen_problem}" -eq 0 && "${qemu_alive}" -eq 1 ]]; then
+        hmp "${sock}" "screendump ${screen_ppm}" || echo "    WARNING: monitor screendump (ppm) command failed" >&2
+        hmp "${sock}" "screendump ${screen_png} -f png" || true
+    fi
 
     # Do not drive the interactive screens any further -- just power off.
     stop_qemu "${qpid}"
@@ -343,42 +432,19 @@ run_hub_smoke() {
         tail -n 120 "${log}" >&2
         return 1
     fi
-    if [[ "${seen_hub}" -eq 0 ]]; then
-        echo "FATAL: [${variant}] timed out after ${elapsed}s without reaching the Anaconda text hub prompt" >&2
+    if [[ "${qemu_alive}" -eq 0 ]]; then
+        echo "FATAL: [${variant}] qemu exited before the ${HUB_SCREENDUMP_WAIT_SEC}s screendump wait completed -- likely a crash" >&2
         tail -n 120 "${log}" >&2
         return 1
     fi
 
-    # Pull out the hub menu block itself (the numbered "N) [x]/[!] Spoke
-    # name" lines) so we can show it verbatim and check "Software
-    # selection" specifically. Anaconda redraws this screen region using
-    # cursor-positioning escapes rather than newlines (so "Installation"
-    # and item 1 end up concatenated on the same stripped-text line, and
-    # the whole block may be redrawn more than once as other spokes
-    # finish probing in the background) -- so, rather than anchoring on a
-    # literal "Installation" header line, grab every line that matches the
-    # numbered-item pattern and keep only the LAST (most recent) redraw.
-    local plain hub_block
-    plain="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "${log}")"
-    hub_block="$(printf '%s\n' "${plain}" | grep -E '[0-9]+\)[[:space:]]*\[[x!]\]' | tail -n 5 || true)"
-
-    echo "---- [${variant}] Anaconda text hub, as rendered (ANSI escapes stripped) ----"
-    printf '%s\n' "${hub_block}"
-    echo "---- end hub text ----"
-
-    if printf '%s\n' "${hub_block}" | grep -qiE '\[!\][[:space:]]*Software selection'; then
-        echo "FATAL: [${variant}] 'Software selection' shows [!] -- a real package/dependency problem, not merely an item that needs human input" >&2
-        return 1
-    fi
-    if ! printf '%s\n' "${hub_block}" | grep -qiE '\[x\][[:space:]]*Software selection'; then
-        echo "FATAL: [${variant}] could not confirm 'Software selection' is [x] from the captured hub text -- inspect ${log} manually" >&2
+    echo "---- [${variant}] screendump analysis ----"
+    if ! screendump_looks_graphical "${screen_ppm}"; then
+        echo "FATAL: [${variant}] screendump after ${HUB_SCREENDUMP_WAIT_SEC}s does not look like a rendered graphical screen -- see ${screen_png}" >&2
         return 1
     fi
 
-    echo "==> [${variant}] SUCCESS: hub reached, 'Software selection' is [x] (no package/dependency problem), no Problem/nothing-provides line ever seen."
-    echo "    (Other [!] items above -- Installation Destination / Root password / User creation -- are EXPECTED for this"
-    echo "     genuinely interactive kickstart, which deliberately omits partitioning/rootpw/user so a human chooses them;"
-    echo "     see this script's header comment, point 4.)"
+    echo "==> [${variant}] SUCCESS: no Problem/nothing-provides line ever seen, and a real graphical screen rendered after ${HUB_SCREENDUMP_WAIT_SEC}s -- see ${screen_png}."
     return 0
 }
 

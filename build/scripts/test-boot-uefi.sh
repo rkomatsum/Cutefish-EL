@@ -248,9 +248,14 @@ run_uefi_full_install() {
     qemu-img create -f qcow2 "${disk}" 20G >/dev/null
     : > "${log}"
 
-    echo "==> [${variant}] booting QEMU (UEFI/OVMF, -accel kvm -cpu host) for a full unattended install"
+    echo "==> [${variant}] booting QEMU (UEFI/OVMF, -accel kvm -cpu host, -vga virtio) for a full unattended install"
     echo "    ISO: ${UEFI_ISO} (Automática-default + serial-console copy of ${OUT_ISO}'s assembled tree)"
     echo "    OVMF: ${OVMF_PATH}"
+    # -vga virtio (not -vga none): same reasoning as test-boot-iso.sh. The
+    # graphical kickstart (generate-kickstarts.sh) needs a real virtual GPU
+    # for gnome-kiosk/mutter to start against; with no display device at
+    # all Anaconda stops at an interactive RDP-vs-text prompt even for this
+    # fully unattended kickstart, which no real UEFI target hardware lacks.
     nohup qemu-system-x86_64 \
         -name "cutefish-el-${variant}" \
         -M q35 -accel kvm -cpu host -smp "${QEMU_SMP}" -m "${QEMU_RAM_MB}" \
@@ -259,7 +264,7 @@ run_uefi_full_install() {
         -cdrom "${UEFI_ISO}" \
         -boot order=d \
         -serial file:"${log}" \
-        -display none -vga none -monitor none -no-reboot \
+        -display none -vga virtio -monitor none -no-reboot \
         >"${runlog}" 2>&1 &
     qpid=$!
     disown "${qpid}" 2>/dev/null || true
@@ -270,9 +275,9 @@ run_uefi_full_install() {
             problem_line="$(grep -E 'Problem [0-9]+:|nothing provides' "${log}")"
             break
         fi
-        if [[ "${seen_install}" -eq 0 ]] && grep -qF 'Starting automated install.' "${log}" 2>/dev/null; then
+        if [[ "${seen_install}" -eq 0 ]] && grep -qE 'anaconda [0-9].*started\.' "${log}" 2>/dev/null; then
             seen_install=1
-            echo "    [${variant}] t=${elapsed}s: saw 'Starting automated install.'"
+            echo "    [${variant}] t=${elapsed}s: saw Anaconda's startup banner"
         fi
         if grep -qE 'Reached target reboot\.target|reboot: Restarting system' "${log}" 2>/dev/null; then
             seen_done=1
@@ -298,7 +303,7 @@ run_uefi_full_install() {
         return 1
     fi
     if [[ "${seen_install}" -eq 0 ]]; then
-        echo "FATAL: [${variant}] never saw 'Starting automated install.' -- UEFI boot likely never reached GRUB/Anaconda, or a real defect in EFI/BOOT/grub.cfg" >&2
+        echo "FATAL: [${variant}] never saw Anaconda's startup banner -- UEFI boot likely never reached GRUB/Anaconda, or a real defect in EFI/BOOT/grub.cfg" >&2
         tail -n 120 "${log}" >&2
         return 1
     fi
@@ -307,7 +312,7 @@ run_uefi_full_install() {
         tail -n 120 "${log}" >&2
         return 1
     fi
-    echo "==> [${variant}] SUCCESS: clean unattended install over UEFI/OVMF (Starting automated install. ... Reached target reboot.target)"
+    echo "==> [${variant}] SUCCESS: clean unattended install over UEFI/OVMF (Anaconda started ... Reached target reboot.target)"
     return 0
 }
 

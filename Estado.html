@@ -144,13 +144,48 @@ libxcb-devel xcb-util-devel
 fuse3-devel libssh-devel libsmbclient-devel libmtp-devel libzip-devel
 libarchive-devel lzfse-devel(EPEL) xz-devel
 </code></pre>
+<h2>Plan 1 — Empaquetado RPM (completado, fusionado a <code>main</code>)</h2>
+<p>Specs RPM para los componentes de Cutefish (toolkit, framework, core, compositor, filemanager, icons, wallpapers, settings, xdg-desktop-portal-cutefish) construidos dentro de un contenedor Rocky Linux 10, repo propio firmado (GPG, <code>sign-repo.sh</code>), vendorizado de EPEL para las dependencias externas (<code>libheif</code>, <code>libjxl</code>, <code>highway</code>, <code>abseil-cpp</code>, <code>ffmpeg-free</code>, <code>libseat</code>, <code>lzfse</code>, etc.). Ejecutado con <code>subagent-driven-development</code>, revisión final de todo el branch, y fusionado a <code>main</code> antes de iniciar Plan 2.</p>
+<h2>Plan 2 — Tema, sesión, impresión, Firefox, Artcraft Launcher (completado, fusionado a <code>main</code>)</h2>
+<p>Integración de MacTahoe-gtk-theme / MacTahoe-icon-theme, sesión Wayland de Cutefish como opción de login (SDDM), paquetes mínimos de impresión (CUPS + HPLIP), Firefox localizado ES/EN, y un launcher propio ("Artcraft Launcher"). Mismo método de ejecución que Plan 1, también fusionado a <code>main</code>.</p>
+<h2>Plan 3 — Remaster de la ISO + kickstart (completado, fusionado a <code>main</code>, publicado)</h2>
+<p>Diseño en <code>Diseno-Plan3-ISO-Kickstart.md</code>, plan de implementación en <code>docs/superpowers/plans/2026-11-25-plan3-iso-kickstart.md</code>, ejecutado en 10 tareas vía <code>subagent-driven-development</code> más una revisión final de todo el branch, una ronda de correcciones, y un hallazgo adicional escalado (arranque UEFI+USB) verificado y corregido.</p>
+<p><strong>Decisiones clave del usuario en este plan:</strong></p>
+<ul>
+<li>El sistema instalado arranca a modo gráfico por defecto.</li>
+<li>La instalación ofrece modo desatendido y modo interactivo, elegibles desde el menú de arranque de GRUB (4 entradas: Automática, Automática + Google Chrome, Interactiva, Interactiva + Google Chrome).</li>
+<li>Google Chrome se vendoriza offline (como EPEL) y se selecciona vía menú de arranque, no vía checkbox de <code>comps.xml</code>.</li>
+<li>Branding aprobado tal cual se propuso; se mantiene <code>rootpw --plaintext cutefish</code> sin cuenta de usuario separada (decisión de producto explícita, no reabierta por la revisión final).</li>
+<li>Ante un hallazgo de seguridad de la revisión final (la entrada por defecto de GRUB "Automática" podía borrar un disco sin confirmación si nadie interactuaba a tiempo), el usuario eligió "Interactiva" como entrada por defecto.</li>
+<li>Ante el hallazgo adicional de que el arranque UEFI+USB caía al menú de Rocky de fábrica (la partición GPT de la ESP se copia en bruto desde la ISO base de <code>xorriso</code>, independiente del archivo <code>images/efiboot.img</code> del árbol), el usuario eligió corregirlo de inmediato; quedó verificado con arranque real OVMF+USB.</li>
+</ul>
+<p><strong>Verificación real realizada:</strong> instalación completa BIOS y UEFI, arranque desde DVD/CD-attach y desde USB en bruto, los 4 modos de arranque, Chrome presente/ausente según variante, segundo arranque llegando al saludo gráfico de SDDM con el branding correcto — todo con pruebas QEMU reales, no solo revisión de código.</p>
+<p><strong>Entrega final:</strong></p>
+<ul>
+<li>Código: 21 commits locales empujados a <code>origin/main</code> (<code>8420075..0a465a1</code>) el 2026-11-26.</li>
+<li>ISO: <code>Cutefish-EL-10.3-x86_64.iso</code> (2,314,201,088 bytes, SHA-256 <code>41d7fa40498dd5c95d3fed9a2c92870b5e059db49f21e241d8f4ef93bf774fcc</code>), generada en <code>${CUTEFISH_EL_ISO_WORK}/out/</code> (fuera del repo, no sincronizado con Nextcloud).</li>
+<li>Publicada como GitHub Release <code>v1.0.0</code>: <a href="https://github.com/rkomatsum/Cutefish-EL/releases/tag/v1.0.0">https://github.com/rkomatsum/Cutefish-EL/releases/tag/v1.0.0</a> — dividida en 2 partes (<code>part00</code>/<code>part01</code>) por superar el límite de 2 GiB de GitHub Releases; incluye el <code>.sha256</code> y <code>REASSEMBLE.md</code> con instrucciones para reconstruirla (<code>cat part00 part01 > Cutefish-EL-10.3-x86_64.iso</code>) y verificarla.</li>
+</ul>
+<h2>Corrección post-publicación — instalador en modo texto (2026-11-27)</h2>
+<p>El usuario probó el instalador real de la Release <code>v1.0.0</code> y reportó que arrancaba en modo texto, no gráfico. Diagnóstico con <code>superpowers:systematic-debugging</code>:</p>
+<ul>
+<li><strong>Causa raíz confirmada</strong>: <code>build/scripts/generate-kickstarts.sh</code> tenía un comando <code>text</code> literal en el header común de las 4 kickstarts — un <em>Global Constraint</em> que yo mismo escribí en el plan de implementación de Plan 3, heredado sin revisar del spike inicial (que usaba texto solo para pruebas rápidas en VM). Nunca fue algo pedido explícitamente por el usuario.</li>
+<li>Se verificó por extracción directa de <code>images/install.img</code> que el runtime de Anaconda en el ISO <em>minimal</em> ya trae todo lo necesario para modo gráfico (gnome-kiosk, mutter, GTK3, módulo <code>pyanaconda.ui.gui</code>) — <strong>no hizo falta crecer la imagen ni cambiar a la ISO completa de DVD</strong>, contrario a lo que se esperaba al reportar el problema.</li>
+<li>Corrección: <code>text</code> → <code>graphical</code> en el header de <code>generate-kickstarts.sh</code>.</li>
+<li>Hallazgo adicional durante la verificación: con cero dispositivo de video (<code>-vga none</code>, un caso que no se da en hardware real), el kickstart "Automática" (desatendido) se queda esperando una pregunta interactiva de RDP-vs-texto indefinidamente — comportamiento propio de Anaconda, no reproducible en el hardware típico al que apunta esta distro (PC de escritorio con algún adaptador de video). Documentado como riesgo conocido en <code>test-boot-iso.sh</code>/<code>test-boot-uefi.sh</code>, no corregido en el producto por no aplicar al hardware objetivo.</li>
+<li>Verificado con arranque real en QEMU (BIOS los 4 modos, UEFI Automática, segundo arranque a SDDM): capturas de pantalla confirman la pantalla de bienvenida gráfica de Anaconda, y que "Automática" sigue completando sin ninguna interacción humana.</li>
+<li>Arnés de pruebas actualizado (<code>test-boot-iso.sh</code>, <code>test-boot-uefi.sh</code>): el marcador de texto "Starting automated install." ya no aparece en modo gráfico, reemplazado por el banner de arranque de Anaconda (<code>anaconda X.Y.Z... started.</code>); la prueba de humo de "Interactiva" ya no puede leer un hub de texto, reemplazada por captura de pantalla + heurística de cantidad de colores (igual que la ya usada para el saludo de SDDM).</li>
+</ul>
 <h2>Próximos pasos</h2>
 <ol>
 <li>~~Spike de compilación~~ — hecho, viable.</li>
-<li>~~Escribir el documento de diseño~~ — hecho: <code>Diseno-Cutefish-EL.md</code>, ya con revisión de un subagente "builder check" y las 5 preguntas que planteó resueltas (login manager → SDDM, licencias MacTahoe → MIT/GPL-3.0 redistribuibles, <code>settings</code>/<code>xdg-desktop-portal-cutefish</code> → verificados por build real, firma del repo propio, verificación de Secure Boot movida a tarea de implementación).</li>
-<li>Pendiente de aprobación del usuario sobre <code>Diseno-Cutefish-EL.md</code> antes de pasar a la fase de plan de construcción (<code>superpowers:writing-plans</code>).</li>
-<li>Evaluar si <code>terminal</code> (necesita Zig 0.17.1 pinneado + libghostty-vt) entra en el primer corte o se pospone — única pieza del lado Cutefish aún sin verificar.</li>
-<li>Mantener este archivo actualizado en cada sesión de trabajo.</li>
+<li>~~Escribir el documento de diseño~~ — hecho.</li>
+<li>~~Plan 1 — Empaquetado RPM~~ — hecho, fusionado a <code>main</code>.</li>
+<li>~~Plan 2 — Tema/sesión/impresión/Firefox/Artcraft Launcher~~ — hecho, fusionado a <code>main</code>.</li>
+<li>~~Plan 3 — Remaster de la ISO + kickstart~~ — hecho, fusionado a <code>main</code>, ISO publicada como Release <code>v1.0.0</code>.</li>
+<li>~~Corrección: instalador en modo gráfico~~ — hecho, verificado, pendiente de republicar la ISO corregida.</li>
+<li>Pendiente: evaluar si <code>terminal</code> (necesita Zig 0.17.1 pinneado + libghostty-vt) se incorpora en una futura revisión — quedó fuera del alcance de los 3 planes ejecutados.</li>
+<li>Sin otras tareas abiertas conocidas del proyecto. Mantener este archivo actualizado si se reabre trabajo nuevo.</li>
 </ol>
 </body>
 </html>

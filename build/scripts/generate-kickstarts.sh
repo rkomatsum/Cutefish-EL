@@ -39,12 +39,24 @@ fi
 echo "==> Kickstart output directory: ${KS_DIR}"
 echo "==> Reading package manifest: ${MANIFEST}"
 
-# Common header: text install, security defaults, and the embedded repo
-# pointing at the CutefishEL repo baked onto the ISO (Global Constraints).
-# Identical in all four kickstarts.
+# Common header: graphical install, security defaults, and the embedded
+# repo pointing at the CutefishEL repo baked onto the ISO (Global
+# Constraints). Identical in all four kickstarts.
+#
+# `graphical` here (not `text`): the installer runtime on the vendored
+# Rocky 10.3 Minimal ISO already ships everything the GTK Anaconda UI needs
+# (gnome-kiosk/mutter as the Wayland compositor, libgtk-3, the
+# pyanaconda.ui.gui modules -- confirmed by extracting images/install.img
+# and inspecting it directly) and the installation system's type defaults
+# to BOOT_ISO (enabling the compositor) for a normal ISO/kickstart boot, so
+# no larger base ISO or bigger image is needed for this. An earlier version
+# of this header used `text`, carried over unreviewed from the project's
+# compile-ability spike (which only needed a fast, scriptable VM install,
+# not a human-facing one); real-world testing of the shipped installer
+# showed that choice should have been revisited before release.
 HEADER="$(cat <<'EOF'
 #version=RHEL10
-text
+graphical
 repo --name=cutefish-el --baseurl=file:///run/install/repo/CutefishEL --cost=100
 selinux --enforcing
 firewall --enabled

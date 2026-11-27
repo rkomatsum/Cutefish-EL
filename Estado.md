@@ -117,10 +117,51 @@ fuse3-devel libssh-devel libsmbclient-devel libmtp-devel libzip-devel
 libarchive-devel lzfse-devel(EPEL) xz-devel
 ```
 
+## Plan 1 — Empaquetado RPM (completado, fusionado a `main`)
+
+Specs RPM para los componentes de Cutefish (toolkit, framework, core, compositor, filemanager, icons, wallpapers, settings, xdg-desktop-portal-cutefish) construidos dentro de un contenedor Rocky Linux 10, repo propio firmado (GPG, `sign-repo.sh`), vendorizado de EPEL para las dependencias externas (`libheif`, `libjxl`, `highway`, `abseil-cpp`, `ffmpeg-free`, `libseat`, `lzfse`, etc.). Ejecutado con `subagent-driven-development`, revisión final de todo el branch, y fusionado a `main` antes de iniciar Plan 2.
+
+## Plan 2 — Tema, sesión, impresión, Firefox, Artcraft Launcher (completado, fusionado a `main`)
+
+Integración de MacTahoe-gtk-theme / MacTahoe-icon-theme, sesión Wayland de Cutefish como opción de login (SDDM), paquetes mínimos de impresión (CUPS + HPLIP), Firefox localizado ES/EN, y un launcher propio ("Artcraft Launcher"). Mismo método de ejecución que Plan 1, también fusionado a `main`.
+
+## Plan 3 — Remaster de la ISO + kickstart (completado, fusionado a `main`, publicado)
+
+Diseño en `Diseno-Plan3-ISO-Kickstart.md`, plan de implementación en `docs/superpowers/plans/2026-11-25-plan3-iso-kickstart.md`, ejecutado en 10 tareas vía `subagent-driven-development` más una revisión final de todo el branch, una ronda de correcciones, y un hallazgo adicional escalado (arranque UEFI+USB) verificado y corregido.
+
+**Decisiones clave del usuario en este plan:**
+- El sistema instalado arranca a modo gráfico por defecto.
+- La instalación ofrece modo desatendido y modo interactivo, elegibles desde el menú de arranque de GRUB (4 entradas: Automática, Automática + Google Chrome, Interactiva, Interactiva + Google Chrome).
+- Google Chrome se vendoriza offline (como EPEL) y se selecciona vía menú de arranque, no vía checkbox de `comps.xml`.
+- Branding aprobado tal cual se propuso; se mantiene `rootpw --plaintext cutefish` sin cuenta de usuario separada (decisión de producto explícita, no reabierta por la revisión final).
+- Ante un hallazgo de seguridad de la revisión final (la entrada por defecto de GRUB "Automática" podía borrar un disco sin confirmación si nadie interactuaba a tiempo), el usuario eligió "Interactiva" como entrada por defecto.
+- Ante el hallazgo adicional de que el arranque UEFI+USB caía al menú de Rocky de fábrica (la partición GPT de la ESP se copia en bruto desde la ISO base de `xorriso`, independiente del archivo `images/efiboot.img` del árbol), el usuario eligió corregirlo de inmediato; quedó verificado con arranque real OVMF+USB.
+
+**Verificación real realizada:** instalación completa BIOS y UEFI, arranque desde DVD/CD-attach y desde USB en bruto, los 4 modos de arranque, Chrome presente/ausente según variante, segundo arranque llegando al saludo gráfico de SDDM con el branding correcto — todo con pruebas QEMU reales, no solo revisión de código.
+
+**Entrega final:**
+- Código: 21 commits locales empujados a `origin/main` (`8420075..0a465a1`) el 2026-11-26.
+- ISO: `Cutefish-EL-10.3-x86_64.iso` (2,314,201,088 bytes, SHA-256 `41d7fa40498dd5c95d3fed9a2c92870b5e059db49f21e241d8f4ef93bf774fcc`), generada en `${CUTEFISH_EL_ISO_WORK}/out/` (fuera del repo, no sincronizado con Nextcloud).
+- Publicada como GitHub Release `v1.0.0`: https://github.com/rkomatsum/Cutefish-EL/releases/tag/v1.0.0 — dividida en 2 partes (`part00`/`part01`) por superar el límite de 2 GiB de GitHub Releases; incluye el `.sha256` y `REASSEMBLE.md` con instrucciones para reconstruirla (`cat part00 part01 > Cutefish-EL-10.3-x86_64.iso`) y verificarla.
+
+## Corrección post-publicación — instalador en modo texto (2026-11-27)
+
+El usuario probó el instalador real de la Release `v1.0.0` y reportó que arrancaba en modo texto, no gráfico. Diagnóstico con `superpowers:systematic-debugging`:
+
+- **Causa raíz confirmada**: `build/scripts/generate-kickstarts.sh` tenía un comando `text` literal en el header común de las 4 kickstarts — un *Global Constraint* que yo mismo escribí en el plan de implementación de Plan 3, heredado sin revisar del spike inicial (que usaba texto solo para pruebas rápidas en VM). Nunca fue algo pedido explícitamente por el usuario.
+- Se verificó por extracción directa de `images/install.img` que el runtime de Anaconda en el ISO *minimal* ya trae todo lo necesario para modo gráfico (gnome-kiosk, mutter, GTK3, módulo `pyanaconda.ui.gui`) — **no hizo falta crecer la imagen ni cambiar a la ISO completa de DVD**, contrario a lo que se esperaba al reportar el problema.
+- Corrección: `text` → `graphical` en el header de `generate-kickstarts.sh`.
+- Hallazgo adicional durante la verificación: con cero dispositivo de video (`-vga none`, un caso que no se da en hardware real), el kickstart "Automática" (desatendido) se queda esperando una pregunta interactiva de RDP-vs-texto indefinidamente — comportamiento propio de Anaconda, no reproducible en el hardware típico al que apunta esta distro (PC de escritorio con algún adaptador de video). Documentado como riesgo conocido en `test-boot-iso.sh`/`test-boot-uefi.sh`, no corregido en el producto por no aplicar al hardware objetivo.
+- Verificado con arranque real en QEMU (BIOS los 4 modos, UEFI Automática, segundo arranque a SDDM): capturas de pantalla confirman la pantalla de bienvenida gráfica de Anaconda, y que "Automática" sigue completando sin ninguna interacción humana.
+- Arnés de pruebas actualizado (`test-boot-iso.sh`, `test-boot-uefi.sh`): el marcador de texto `"Starting automated install."` ya no aparece en modo gráfico, reemplazado por el banner de arranque de Anaconda (`anaconda X.Y.Z... started.`); la prueba de humo de "Interactiva" ya no puede leer un hub de texto, reemplazada por captura de pantalla + heurística de cantidad de colores (igual que la ya usada para el saludo de SDDM).
+
 ## Próximos pasos
 
 1. ~~Spike de compilación~~ — hecho, viable.
-2. ~~Escribir el documento de diseño~~ — hecho: `Diseno-Cutefish-EL.md`, ya con revisión de un subagente "builder check" y las 5 preguntas que planteó resueltas (login manager → SDDM, licencias MacTahoe → MIT/GPL-3.0 redistribuibles, `settings`/`xdg-desktop-portal-cutefish` → verificados por build real, firma del repo propio, verificación de Secure Boot movida a tarea de implementación).
-3. Pendiente de aprobación del usuario sobre `Diseno-Cutefish-EL.md` antes de pasar a la fase de plan de construcción (`superpowers:writing-plans`).
-4. Evaluar si `terminal` (necesita Zig 0.17.1 pinneado + libghostty-vt) entra en el primer corte o se pospone — única pieza del lado Cutefish aún sin verificar.
-5. Mantener este archivo actualizado en cada sesión de trabajo.
+2. ~~Escribir el documento de diseño~~ — hecho.
+3. ~~Plan 1 — Empaquetado RPM~~ — hecho, fusionado a `main`.
+4. ~~Plan 2 — Tema/sesión/impresión/Firefox/Artcraft Launcher~~ — hecho, fusionado a `main`.
+5. ~~Plan 3 — Remaster de la ISO + kickstart~~ — hecho, fusionado a `main`, ISO publicada como Release `v1.0.0`.
+6. ~~Corrección: instalador en modo gráfico~~ — hecho, verificado, pendiente de republicar la ISO corregida.
+7. Pendiente: evaluar si `terminal` (necesita Zig 0.17.1 pinneado + libghostty-vt) se incorpora en una futura revisión — quedó fuera del alcance de los 3 planes ejecutados.
+8. Sin otras tareas abiertas conocidas del proyecto. Mantener este archivo actualizado si se reabre trabajo nuevo.
