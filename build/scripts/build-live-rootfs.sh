@@ -143,6 +143,29 @@ podman run --rm \
         fi
         echo "    OK: all ${#cutefish_pkgs[@]} package(s) installed"
 
+        # The google-chrome-stable RPM'"'"'s own %post scriptlet drops an
+        # ENABLED /etc/yum.repos.d/google-chrome.repo pointing at Googles
+        # real internet infrastructure. This is the one non-vendored,
+        # non-signed-by-this-project repo config that would otherwise
+        # survive into an entirely self-contained, offline image -- it
+        # never breaks this tasks own functional requirements (the OS still
+        # installs/boots fully offline; the repo is only ever consulted on
+        # a future `dnf update`), but it is a real deviation from the
+        # project'"'"'s "100% offline, fully vendored/signed" posture, so it is
+        # disabled here, mirroring the cleanup already done for the
+        # build-time cutefish-el.repo above.
+        GOOGLE_CHROME_REPO="${LIVE_ROOT}/etc/yum.repos.d/google-chrome.repo"
+        if [[ -f "${GOOGLE_CHROME_REPO}" ]]; then
+            echo "==> Disabling the google-chrome.repo dropped in by google-chrome-stables own scriptlet"
+            sed -i "s/^enabled=1/enabled=0/" "${GOOGLE_CHROME_REPO}"
+            if ! grep -qxF "enabled=0" "${GOOGLE_CHROME_REPO}"; then
+                echo "FATAL: ${GOOGLE_CHROME_REPO} does not read enabled=0 after the sed substitution:" >&2
+                cat "${GOOGLE_CHROME_REPO}" >&2
+                exit 1
+            fi
+            echo "    OK: google-chrome.repo now reads enabled=0"
+        fi
+
         echo "==> [Step 3/4] Enabling SDDM, confirming GDM is gone"
         systemctl --root="${LIVE_ROOT}" enable sddm.service
 
