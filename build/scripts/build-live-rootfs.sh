@@ -133,6 +133,8 @@ podman run --rm \
         # The key is the one embedded in the SHA-256-pinned Chrome RPM
         # (build/gpg/google-linux-signing-key.asc, fingerprint
         # EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796).
+        # Added during Task 6 end-to-end testing, not in the Task 3 isolated review:
+        # any fresh install of google-chrome-stable into this rpmdb triggers the nested import.
         echo "==> Importing the Google Linux signing key into live-root own rpmdb"
         rpm --root="${LIVE_ROOT}" --import /work/gpg/google-linux-signing-key.asc
 
@@ -143,6 +145,10 @@ podman run --rm \
         cp /work/cutefish-el.repo "${LIVE_ROOT}/etc/yum.repos.d/cutefish-el.repo"
 
         dnf --installroot="${LIVE_ROOT}" install -y "${cutefish_pkgs[@]}"
+        # Expected on every clean build, not a regression: the google-chrome-stable scriptlet
+        # prints "cannot create transaction lock" / "key 1 import failed" (its own redundant key
+        # import, which fails on the rpmdb lock). The Google key is already imported above.
+        echo "    (note: a transient rpm lock and key 1 import failed line from google-chrome-stable is expected; see comment above)"
 
         echo "==> Removing the build-time CutefishEL repo file (its baseurl only exists inside this build container)"
         rm -f "${LIVE_ROOT}/etc/yum.repos.d/cutefish-el.repo"
