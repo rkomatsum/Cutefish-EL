@@ -6,6 +6,8 @@
 # Produces ${CUTEFISH_EL_ISO_WORK}/out/Cutefish-EL-10.3-Live-x86_64.iso.
 #
 # Stage order:
+#   0. Remove any stale ${CUTEFISH_EL_ISO_WORK}/live-root (clean-room start;
+#      see the comment above the first run_stage call).
 #   1. download-and-verify-iso.sh     -- download and cryptographically verify
 #                                        the base Rocky Linux 10.3 Workstation
 #                                        Live ISO (Task 1).
@@ -39,6 +41,28 @@ run_stage() {
         exit 1
     fi
 }
+
+# Start from a pristine live-root every time this is the top-level entry
+# point. compute-gnome-removal-set.sh deliberately reuses an existing
+# live-root (so re-running that one stage mid-pipeline does not discard
+# later stages' work), but if a previous complete run left a stripped
+# live-root behind, it would recompute the removal set against the wrong
+# baseline and corrupt build/manifests/gnome-removal-set.txt. Remove it here
+# so the whole pipeline always starts clean.
+ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/iso-work}"
+LIVE_ROOT="${ISO_WORK}/live-root"
+if [[ -e "${LIVE_ROOT}" ]]; then
+    echo "==> Removing stale live-root for a clean run: ${LIVE_ROOT}"
+    # live-root holds subordinate-UID files written by rootless podman
+    # (see compute-gnome-removal-set.sh), which the host user cannot delete
+    # directly, so remove it from inside the same build image.
+    podman run --rm -v "${ISO_WORK}:/iso-work:Z" cutefish-el-rpmbuild:latest \
+        bash -c 'chmod -R u+w /iso-work/live-root 2>/dev/null || true; rm -rf /iso-work/live-root'
+    if [[ -e "${LIVE_ROOT}" ]]; then
+        echo "FATAL: could not remove stale live-root: ${LIVE_ROOT}" >&2
+        exit 1
+    fi
+fi
 
 run_stage "download and verify the base Rocky 10.3 Workstation Live ISO" "${SCRIPT_DIR}/download-and-verify-iso.sh"
 run_stage "compute the GNOME removal set"                               "${SCRIPT_DIR}/compute-gnome-removal-set.sh"
