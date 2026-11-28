@@ -263,6 +263,15 @@ AUTOLOGIN
 # equivalent to adapt.
 if [ -f /usr/share/applications/liveinst.desktop ]; then
   sed -i -e "s/NoDisplay=true/NoDisplay=false/" /usr/share/applications/liveinst.desktop
+  # Warn rather than exit on a failed substitution: this script is
+  # sourced into livesys-main'"'"'s single first-boot run (". sessions.d/
+  # livesys-cutefish"), not executed as its own subprocess, so calling
+  # exit here would abort the rest of first-boot setup -- hostname,
+  # liveuser permissions, and the /.liveimg-configured marker -- instead
+  # of just this one cosmetic step.
+  if ! grep -qxF "NoDisplay=false" /usr/share/applications/liveinst.desktop; then
+    echo "livesys-cutefish: WARNING: NoDisplay=false substitution did not take effect in liveinst.desktop (installer launcher may stay hidden)" >&2
+  fi
 fi
 
 # Do not require authentication for starting the installer
