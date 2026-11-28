@@ -312,6 +312,68 @@ FOE
         fi
         bash -n "${SESSIONS_DIR}/livesys-cutefish"
         echo "    OK: livesys-cutefish written and syntactically valid"
+
+        # Added during Task 7 end-to-end boot testing, not in the Task 3
+        # isolated review: every dnf/rpm install above runs inside this
+        # ROOTLESS podman container, which has no CAP_MAC_ADMIN, so none of
+        # it could ever set a real security.selinux file context on
+        # anything written into live-root (removed GNOME files aside, every
+        # package installed or rewritten by Steps 1-6 above is affected).
+        # live-root still ships SELINUX=enforcing (Rockys own default,
+        # untouched by this script), so a real boot of the shipped ISO
+        # tries to enforce a policy against files this build could never
+        # actually label. Confirmed empirically (Task 7): this is fatal,
+        # not cosmetic -- systemd (PID 1) fails to fix the SELinux security
+        # context of every single /dev node, then "Failed to allocate
+        # manager object: Permission denied" / "Freezing execution." a few
+        # seconds into the real root, before SDDM or Cutefish ever start.
+        # Also confirmed (Task 7): the stock, unmodified Rocky Live ISO
+        # boots cleanly with SELinux enforcing on the same host/QEMU flags,
+        # so this is specific to this builds inability to label files, not
+        # a host/kernel/KVM incompatibility.
+        #
+        # FIRST FIX TRIED, CONFIRMED INSUFFICIENT (kept here as the record,
+        # not as what this script does): dropping a /.autorelabel marker --
+        # the standard mechanism selinux-autorelabel.service looks for on
+        # every SELinux-enabled systemd boot, and what Anaconda itself
+        # relies on for a fresh kickstart/interactive install -- does NOT
+        # fix this on a LIVE image, confirmed by rebuilding with exactly
+        # that marker and re-booting: the IDENTICAL crash still happens, at
+        # the same point, because manager_new() (where PID 1 builds its own
+        # internal state) fails and the kernel freezes BEFORE systemd ever
+        # runs its generators -- and the autorelabel generator, which is
+        # what would redirect default.target to selinux-autorelabel.target,
+        # is itself one of those generators. The marker is never even
+        # consulted. Even if it were: selinux-autorelabel ends by calling
+        # `systemctl reboot`, which on a real live medium (squashfs lower +
+        # tmpfs upper overlay) would discard every relabeled file the
+        # instant the tmpfs is gone, and the squashfs still carries
+        # /.autorelabel forever, since the lower layer is never written --
+        # so even a successful relabel there could only ever reboot into
+        # relabeling again, forever. That mechanism is for installed,
+        # persistent disks (where the relabeled state survives the
+        # reboot), not for a live images own boot.
+        #
+        # REAL FIX, verified by rebuilding with it and confirming a clean
+        # boot all the way to a fully rendered, autologin-d Cutefish
+        # desktop (screendump: 86076 distinct colours, 0% near-black; see
+        # the Task 7 report): set SELINUX=permissive in live-roots own
+        # /etc/selinux/config. Permissive still loads the policy and logs
+        # denials (closer to "SELinux is on" than fully disabling it would
+        # be), but does not block anything, so the mislabelled-by-this-
+        # rootless-build files this image inevitably ships can no longer
+        # freeze PID 1. This only changes what the LIVE medium itself
+        # boots with; it says nothing about the separately-built installed
+        # system (Task 8s concern -- see the Task 7 report for why that
+        # is expected to differ).
+        echo "==> [Task 7 fix] Setting SELINUX=permissive in live-root (this rootless-podman build cannot set real SELinux file contexts; see comment above)"
+        sed -i "s/^SELINUX=enforcing\$/SELINUX=permissive/" "${LIVE_ROOT}/etc/selinux/config"
+        if ! grep -qxF "SELINUX=permissive" "${LIVE_ROOT}/etc/selinux/config"; then
+            echo "FATAL: ${LIVE_ROOT}/etc/selinux/config does not read SELINUX=permissive after the rewrite" >&2
+            cat "${LIVE_ROOT}/etc/selinux/config" >&2
+            exit 1
+        fi
+        echo "    OK: ${LIVE_ROOT}/etc/selinux/config now reads SELINUX=permissive"
     '
 
 echo "==> Done. live-root is now Cutefish-EL at ${ISO_WORK}/live-root"
