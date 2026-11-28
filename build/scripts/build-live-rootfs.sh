@@ -3,6 +3,8 @@
 #
 # Task 3 of the Plan 4 Live-ISO work: swaps the live rootfs extracted by
 # Task 2 (compute-gnome-removal-set.sh) from GNOME to Cutefish-EL.
+# Task 4 extends it: writes the Cutefish live-session boot script
+# (livesys-cutefish) and retargets /etc/sysconfig/livesys at it.
 #
 # Consumes (all pre-existing, read-only to this script):
 #   - build/manifests/gnome-removal-set.txt    (Task 2's verified removal set)
@@ -13,11 +15,16 @@
 #     the vendored AppStream/CRB closure (vendor-appstream-crb-runtime.sh),
 #     the vendored EPEL-only closure (vendor-epel-runtime.sh), and the
 #     vendored google-chrome-stable RPM (vendor-google-chrome.sh).
+#   - live-root/usr/libexec/livesys/sessions.d/livesys-gnome -- the stock
+#     GNOME live-session script, read as the reference livesys-cutefish is
+#     adapted from (NOT copied verbatim; see the Task 4 step below for what
+#     is kept and what is dropped).
 #
 # Produces: ${CUTEFISH_EL_ISO_WORK}/live-root/ -- GNOME/gdm removed,
-# Cutefish-EL + SDDM + Chrome installed, SDDM enabled, branding applied.
-# Left in place (NOT repacked) for Task 4 to add live-session scripting to,
-# and for Task 5 to repack into a new squashfs.img.
+# Cutefish-EL + SDDM + Chrome installed, SDDM enabled, branding applied,
+# live-session autologin/installer-launcher scripting wired up via
+# livesys-cutefish. Left in place (NOT repacked) for Task 5 to repack into
+# a new squashfs.img.
 #
 # Repo-pointing approach (deliberately NOT re-invented -- copied from the
 # already-proven pattern in test-cleanroom-install.sh / sign-repo.sh):
@@ -89,7 +96,7 @@ podman run --rm \
 
         LIVE_ROOT=/iso-work/live-root
 
-        echo "==> [Step 1/4] Removing the GNOME package set"
+        echo "==> [Step 1/6] Removing the GNOME package set"
         mapfile -t removal_pkgs < <(grep -v "^[[:space:]]*$" /work/manifests/gnome-removal-set.txt)
         echo "    (${#removal_pkgs[@]} package(s) to remove)"
         dnf --installroot="${LIVE_ROOT}" remove -y "${removal_pkgs[@]}"
@@ -110,7 +117,7 @@ podman run --rm \
         fi
         echo "    OK: all ${#removal_pkgs[@]} removed package(s) report not installed"
 
-        echo "==> [Step 2/4] Installing the Cutefish-EL set (cutefish-el-packages.txt + google-chrome-stable)"
+        echo "==> [Step 2/6] Installing the Cutefish-EL set (cutefish-el-packages.txt + google-chrome-stable)"
         mapfile -t cutefish_pkgs < <(grep -v "^[[:space:]]*$" /work/manifests/cutefish-el-packages.txt)
         cutefish_pkgs+=( "google-chrome-stable" )
         echo "    (${#cutefish_pkgs[@]} package(s): ${cutefish_pkgs[*]})"
@@ -166,7 +173,7 @@ podman run --rm \
             echo "    OK: google-chrome.repo now reads enabled=0"
         fi
 
-        echo "==> [Step 3/4] Enabling SDDM, confirming GDM is gone"
+        echo "==> [Step 3/6] Enabling SDDM, confirming GDM is gone"
         systemctl --root="${LIVE_ROOT}" enable sddm.service
 
         # Plain readlink (not -f): the symlink itself is an absolute path
@@ -192,7 +199,7 @@ podman run --rm \
         fi
         echo "    OK: gdm reports not installed"
 
-        echo "==> [Step 4/4] Applying branding to /etc/os-release"
+        echo "==> [Step 4/6] Applying branding to /etc/os-release"
         sed -i "s/^NAME=.*/NAME=\"Cutefish-EL\"/" "${LIVE_ROOT}/etc/os-release"
         sed -i "s/^PRETTY_NAME=.*/PRETTY_NAME=\"Cutefish-EL 10.3\"/" "${LIVE_ROOT}/etc/os-release"
 
@@ -208,6 +215,77 @@ podman run --rm \
         echo "--- live-root etc/os-release ---"
         cat "${LIVE_ROOT}/etc/os-release"
         echo "--------------------------------"
+
+        echo "==> [Step 5/6] Selecting the cutefish live session (etc/sysconfig/livesys)"
+        cat > "${LIVE_ROOT}/etc/sysconfig/livesys" << FOE
+# Session type for desktop environment livesys setup
+livesys_session="cutefish"
+FOE
+
+        if ! grep -qxF "livesys_session=\"cutefish\"" "${LIVE_ROOT}/etc/sysconfig/livesys"; then
+            echo "FATAL: etc/sysconfig/livesys does not read livesys_session=\"cutefish\" after the rewrite" >&2
+            exit 1
+        fi
+        echo "    OK: etc/sysconfig/livesys now selects cutefish"
+
+        echo "==> [Step 6/6] Writing the livesys-cutefish live-session script"
+        SESSIONS_DIR="${LIVE_ROOT}/usr/libexec/livesys/sessions.d"
+        cat > "${SESSIONS_DIR}/livesys-cutefish" << FOE
+#!/usr/bin/sh
+#
+# live-cutefish: cutefish-specific setup for livesys
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Adapted from livesys-gnome. Kept: autologin (retargeted from gdm to
+# sddm/cutefish-wayland), making the "Install to Hard Drive" launcher
+# visible, and the polkit rule that lets liveuser run it without
+# re-authenticating. Dropped (GNOME-Shell-specific, no Cutefish
+# equivalent needed): the gnome-initial-setup/anaconda spoke-suppression
+# block, the GNOME Shell favorite-apps schema override plus the
+# liveinst-to-anaconda.desktop rename it required, and the Fedora/GNOME
+# welcome-screen block. Anaconda interactive user-account creation is
+# intentionally left enabled (not suppressed).
+
+# Auto-login the live user into the Cutefish Wayland session
+mkdir -p /etc/sddm.conf.d
+cat > /etc/sddm.conf.d/zz-cutefish-autologin.conf << AUTOLOGIN
+[Autologin]
+User=liveuser
+Session=cutefish-wayland.desktop
+AUTOLOGIN
+
+# Make the installer show up. Artcraft Launcher -- the only
+# Cutefish-specific app with any enumeration logic of its own -- was
+# inspected directly (its packaged .desktop entry and docs): it is a
+# normal /usr/share/applications/*.desktop app with no separate
+# manifest, so a plain NoDisplay flip is enough; the GNOME-Shell-dash
+# rename-to-anaconda.desktop/favorite-apps trick has no Cutefish
+# equivalent to adapt.
+if [ -f /usr/share/applications/liveinst.desktop ]; then
+  sed -i -e "s/NoDisplay=true/NoDisplay=false/" /usr/share/applications/liveinst.desktop
+fi
+
+# Do not require authentication for starting the installer
+cat > /usr/share/polkit-1/rules.d/20-livesys-cutefish.rules << POLKIT
+polkit.addRule(function(action, subject) {
+    if (!subject.local)
+        return undefined;
+    if (subject.user !== "liveuser")
+        return undefined;
+    if (action.id.indexOf("org.fedoraproject.pkexec.liveinst") !== 0)
+        return undefined;
+    return "yes";
+});
+POLKIT
+FOE
+        chmod 0755 "${SESSIONS_DIR}/livesys-cutefish"
+
+        if [[ ! -x "${SESSIONS_DIR}/livesys-cutefish" ]]; then
+            echo "FATAL: ${SESSIONS_DIR}/livesys-cutefish was not written or is not executable" >&2
+            exit 1
+        fi
+        bash -n "${SESSIONS_DIR}/livesys-cutefish"
+        echo "    OK: livesys-cutefish written and syntactically valid"
     '
 
 echo "==> Done. live-root is now Cutefish-EL at ${ISO_WORK}/live-root"
