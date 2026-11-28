@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # download-and-verify-iso.sh
 #
-# Task 5 of the Plan 3 ISO/kickstart work: downloads and cryptographically
-# verifies the base Rocky Linux 10.3 "minimal" install ISO that Task 7's
-# build-iso.sh remasters into the Cutefish-EL installer. This task is
-# independent of Tasks 1-4 -- it shares no files with them.
+# Task 1 of the Plan 4 Live-ISO work: downloads and cryptographically
+# verifies the base Rocky Linux 10.3 Workstation Live install ISO that later
+# tasks remaster into the Cutefish-EL installer. (Originally written for
+# Plan 3's "minimal" ISO; repointed at the Workstation Live ISO for Plan 4 --
+# the verification logic below is unchanged and base-ISO-agnostic.)
 #
 # This ISO becomes the base of an installer that will run as root on
 # someone's machine, so the verification here is real, not cosmetic. Two
@@ -53,8 +54,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/iso-work}"
 mkdir -p "${ISO_WORK}"
 
-BASE_URL="https://download.rockylinux.org/pub/rocky/10.3/isos/x86_64"
-ISO_BASENAME="Rocky-10.3-20261113.0-x86_64-minimal.iso"
+BASE_URL="https://download.rockylinux.org/pub/rocky/10.3/live/x86_64"
+ISO_BASENAME="Rocky-10.3-Workstation-x86_64-20261112.0.iso"
 ISO_URL="${BASE_URL}/${ISO_BASENAME}"
 CHECKSUM_URL="${BASE_URL}/CHECKSUM"
 CHECKSUM_ASC_URL="${BASE_URL}/CHECKSUM.asc"
@@ -65,10 +66,10 @@ CHECKSUM_DEST="${ISO_WORK}/CHECKSUM"
 CHECKSUM_ASC_DEST="${ISO_WORK}/CHECKSUM.asc"
 KEY_DEST="${ISO_WORK}/RPM-GPG-KEY-Rocky-10"
 
-# Pinned Global Constraint value for this exact ISO build (Rocky 10.3,
-# 20261113.0). See the header comment above for why this is checked
-# against BOTH this pin and the freshly-downloaded CHECKSUM file.
-PINNED_ISO_SHA256="878a3f92281d3eb91ca9d1a195794d47b5bce4e02a85f351c606709e98481cc4"
+# Pinned Global Constraint value for this exact ISO build (Rocky 10.3
+# Workstation Live, 20261112.0). See the header comment above for why this
+# is checked against BOTH this pin and the freshly-downloaded CHECKSUM file.
+PINNED_ISO_SHA256="6dc830628ebad69db65aa67b3eb3c3e249656186281933bed6936ae7c3b5a589"
 
 # Rocky Linux 10 release-engineering key, NOT the generic "rockyofficial"
 # key. See the header comment above.
