@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# build-live-rootfs.sh
+#
+# Task 3 of the Plan 4 Live-ISO work: swaps the live rootfs extracted by
+# Task 2 (compute-gnome-removal-set.sh) from GNOME to Cutefish-EL.
+#
+# Consumes (all pre-existing, read-only to this script):
+#   - build/manifests/gnome-removal-set.txt    (Task 2's verified removal set)
+#   - build/manifests/cutefish-el-packages.txt (Plans 1-3, unchanged)
+#   - build/cutefish-el.repo + build/gpg/cutefish-el-release.asc +
+#     build/repo-staging/ -- the already-signed, already-indexed CutefishEL
+#     repo (sign-repo.sh) which already contains this project's own RPMs,
+#     the vendored AppStream/CRB closure (vendor-appstream-crb-runtime.sh),
+#     the vendored EPEL-only closure (vendor-epel-runtime.sh), and the
+#     vendored google-chrome-stable RPM (vendor-google-chrome.sh).
+#
+# Produces: ${CUTEFISH_EL_ISO_WORK}/live-root/ -- GNOME/gdm removed,
+# Cutefish-EL + SDDM + Chrome installed, SDDM enabled, branding applied.
+# Left in place (NOT repacked) for Task 4 to add live-session scripting to,
+# and for Task 5 to repack into a new squashfs.img.
+#
+# Repo-pointing approach (deliberately NOT re-invented -- copied from the
+# already-proven pattern in test-cleanroom-install.sh / sign-repo.sh):
+#   - `dnf --installroot=<root>` reads repo config from <root>/etc/
+#     yum.repos.d/, not from the build container's own config (verified
+#     empirically before writing this script). live-root already ships
+#     Rocky's own baseos/appstream/extras repos (enabled by default) plus
+#     crb (disabled by default); build/cutefish-el.repo is additionally
+#     copied in, exactly mirroring test-cleanroom-install.sh's own
+#     combination of "Rocky's real repos, still enabled" + "our signed repo,
+#     added on top" -- NOT a disable-everything-but-ours transaction.
+#   - The project's public GPG key is imported into live-root's own rpmdb
+#     (`rpm --root=<root> --import`) before the install, same as
+#     test-cleanroom-install.sh's `rpm --import` step.
+#   - cutefish-el.repo's baseurl is file:///work/repo-staging, an absolute
+#     path inside the build container -- it resolves correctly regardless
+#     of --installroot because dnf repo URLs are not installroot-relative.
+#   - The build-time repo file is removed from live-root again once the
+#     install is done: its baseurl (file:///work/repo-staging) only exists
+#     inside this build container, and would be a dead repo reference if
+#     shipped on the live image.
+#
+# Usage: build/scripts/build-live-rootfs.sh
+# Run from anywhere; paths are resolved relative to this script's location
+# except for the configurable ISO work directory below.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUILD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+MANIFEST_DIR="${BUILD_DIR}/manifests"
+
+# Same CUTEFISH_EL_ISO_WORK env var and default as Task 1/2's scripts.
+ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/iso-work}"
+
+IMAGE="cutefish-el-rpmbuild:latest"
+
+GNOME_REMOVAL_SET="${MANIFEST_DIR}/gnome-removal-set.txt"
+PACKAGES_MANIFEST="${MANIFEST_DIR}/cutefish-el-packages.txt"
+
+if [[ ! -s "${GNOME_REMOVAL_SET}" ]]; then
+    echo "FATAL: ${GNOME_REMOVAL_SET} not found (or empty)." >&2
+    echo "       Run build/scripts/compute-gnome-removal-set.sh (Task 2) first." >&2
+    exit 1
+fi
+if [[ ! -s "${PACKAGES_MANIFEST}" ]]; then
+    echo "FATAL: ${PACKAGES_MANIFEST} not found (or empty)." >&2
+    exit 1
+fi
+if [[ ! -f "${BUILD_DIR}/gpg/cutefish-el-release.asc" ]]; then
+    echo "FATAL: ${BUILD_DIR}/gpg/cutefish-el-release.asc not found -- run build/scripts/sign-repo.sh first." >&2
+    exit 1
+fi
+if [[ ! -f "${ISO_WORK}/live-root/usr/lib/sysimage/rpm/rpmdb.sqlite" ]]; then
+    echo "FATAL: ${ISO_WORK}/live-root does not look like an extracted live rootfs (no rpmdb)." >&2
+    echo "       Run build/scripts/compute-gnome-removal-set.sh (Task 2) first." >&2
+    exit 1
+fi
+
+echo "==> ISO work directory: ${ISO_WORK}"
+echo "==> Build directory (mounted at /work in the container): ${BUILD_DIR}"
+echo "==> Swapping live-root from GNOME to Cutefish-EL inside ${IMAGE}"
+
+podman run --rm \
+    -v "${BUILD_DIR}:/work:Z" \
+    -v "${ISO_WORK}:/iso-work:Z" \
+    "${IMAGE}" \
+    bash -euc '
+        set -euo pipefail
+
+        LIVE_ROOT=/iso-work/live-root
+
+        echo "==> [Step 1/4] Removing the GNOME package set"
+        mapfile -t removal_pkgs < <(grep -v "^[[:space:]]*$" /work/manifests/gnome-removal-set.txt)
+        echo "    (${#removal_pkgs[@]} package(s) to remove)"
+        dnf --installroot="${LIVE_ROOT}" remove -y "${removal_pkgs[@]}"
+
+        echo "==> Verifying every removed package genuinely reports not installed"
+        still_present=()
+        for pkg in "${removal_pkgs[@]}"; do
+            out="$(rpm --root="${LIVE_ROOT}" -q "${pkg}" 2>&1 || true)"
+            if [[ "${out}" != *"is not installed"* ]]; then
+                echo "    STILL PRESENT: ${pkg}: ${out}" >&2
+                still_present+=( "${pkg}" )
+            fi
+        done
+        if [[ ${#still_present[@]} -gt 0 ]]; then
+            echo "FATAL: ${#still_present[@]} package(s) from the removal set are still present after dnf remove:" >&2
+            printf "    %s\n" "${still_present[@]}" >&2
+            exit 1
+        fi
+        echo "    OK: all ${#removal_pkgs[@]} removed package(s) report not installed"
+
+        echo "==> [Step 2/4] Installing the Cutefish-EL set (cutefish-el-packages.txt + google-chrome-stable)"
+        mapfile -t cutefish_pkgs < <(grep -v "^[[:space:]]*$" /work/manifests/cutefish-el-packages.txt)
+        cutefish_pkgs+=( "google-chrome-stable" )
+        echo "    (${#cutefish_pkgs[@]} package(s): ${cutefish_pkgs[*]})"
+
+        echo "==> Importing the project public key into live-roots own rpmdb"
+        rpm --root="${LIVE_ROOT}" --import /work/gpg/cutefish-el-release.asc
+
+        echo "==> Enabling crb (needed by the Cutefish-EL set, same as test-cleanroom-install.sh)"
+        dnf --installroot="${LIVE_ROOT}" config-manager --set-enabled crb
+
+        echo "==> Dropping in the CutefishEL repo pointing at the signed, vendored repo-staging"
+        cp /work/cutefish-el.repo "${LIVE_ROOT}/etc/yum.repos.d/cutefish-el.repo"
+
+        dnf --installroot="${LIVE_ROOT}" install -y "${cutefish_pkgs[@]}"
+
+        echo "==> Removing the build-time CutefishEL repo file (its baseurl only exists inside this build container)"
+        rm -f "${LIVE_ROOT}/etc/yum.repos.d/cutefish-el.repo"
+
+        echo "==> Verifying every package in the Cutefish-EL set is now installed"
+        missing=()
+        for pkg in "${cutefish_pkgs[@]}"; do
+            if ! rpm --root="${LIVE_ROOT}" -q "${pkg}" >/dev/null 2>&1; then
+                missing+=( "${pkg}" )
+            fi
+        done
+        if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "FATAL: ${#missing[@]} package(s) from the Cutefish-EL set are missing after dnf install:" >&2
+            printf "    %s\n" "${missing[@]}" >&2
+            exit 1
+        fi
+        echo "    OK: all ${#cutefish_pkgs[@]} package(s) installed"
+
+        echo "==> [Step 3/4] Enabling SDDM, confirming GDM is gone"
+        systemctl --root="${LIVE_ROOT}" enable sddm.service
+
+        # Plain readlink (not -f): the symlink itself is an absolute path
+        # ("/usr/lib/systemd/system/sddm.service", relative to live-root as
+        # the eventual real root, NOT to this build containers own "/").
+        # readlink -f would instead chase that absolute target against the
+        # build containers own filesystem and silently report whatever (or
+        # nothing) lives at /usr/lib/systemd/system/sddm.service there --
+        # exactly the wrong thing to assert on.
+        DM_LINK="${LIVE_ROOT}/etc/systemd/system/display-manager.service"
+        DM_TARGET="$(readlink "${DM_LINK}")"
+        EXPECTED_TARGET="/usr/lib/systemd/system/sddm.service"
+        if [[ "${DM_TARGET}" != "${EXPECTED_TARGET}" ]]; then
+            echo "FATAL: ${DM_LINK} does not point at sddm.service (got: ${DM_TARGET})" >&2
+            exit 1
+        fi
+        echo "    OK: display-manager.service -> ${DM_TARGET}"
+
+        GDM_CHECK="$(rpm --root="${LIVE_ROOT}" -q gdm 2>&1 || true)"
+        if [[ "${GDM_CHECK}" != *"is not installed"* ]]; then
+            echo "FATAL: gdm is still reported installed in live-root: ${GDM_CHECK}" >&2
+            exit 1
+        fi
+        echo "    OK: gdm reports not installed"
+
+        echo "==> [Step 4/4] Applying branding to /etc/os-release"
+        sed -i "s/^NAME=.*/NAME=\"Cutefish-EL\"/" "${LIVE_ROOT}/etc/os-release"
+        sed -i "s/^PRETTY_NAME=.*/PRETTY_NAME=\"Cutefish-EL 10.3\"/" "${LIVE_ROOT}/etc/os-release"
+
+        if ! grep -qxF "NAME=\"Cutefish-EL\"" "${LIVE_ROOT}/etc/os-release"; then
+            echo "FATAL: NAME= substitution did not take effect in ${LIVE_ROOT}/etc/os-release" >&2
+            exit 1
+        fi
+        if ! grep -qxF "PRETTY_NAME=\"Cutefish-EL 10.3\"" "${LIVE_ROOT}/etc/os-release"; then
+            echo "FATAL: PRETTY_NAME= substitution did not take effect in ${LIVE_ROOT}/etc/os-release" >&2
+            exit 1
+        fi
+        echo "    OK: branding applied"
+        echo "--- live-root etc/os-release ---"
+        cat "${LIVE_ROOT}/etc/os-release"
+        echo "--------------------------------"
+    '
+
+echo "==> Done. live-root is now Cutefish-EL at ${ISO_WORK}/live-root"
