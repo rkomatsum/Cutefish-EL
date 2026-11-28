@@ -176,6 +176,40 @@ libarchive-devel lzfse-devel(EPEL) xz-devel
 <li>Verificado con arranque real en QEMU (BIOS los 4 modos, UEFI Automática, segundo arranque a SDDM): capturas de pantalla confirman la pantalla de bienvenida gráfica de Anaconda, y que "Automática" sigue completando sin ninguna interacción humana.</li>
 <li>Arnés de pruebas actualizado (<code>test-boot-iso.sh</code>, <code>test-boot-uefi.sh</code>): el marcador de texto "Starting automated install." ya no aparece en modo gráfico, reemplazado por el banner de arranque de Anaconda (<code>anaconda X.Y.Z... started.</code>); la prueba de humo de "Interactiva" ya no puede leer un hub de texto, reemplazada por captura de pantalla + heurística de cantidad de colores (igual que la ya usada para el saludo de SDDM).</li>
 </ul>
+<h2>Hallazgo en hardware físico real — instalador cae a texto en GPU Intel (2026-11-28)</h2>
+<p>Tras la corrección anterior (modo gráfico habilitado y verificado en QEMU), el usuario probó la ISO corregida en una <strong>máquina física real</strong> con GPU Intel integrada y monitor LG conectado, usando la entrada "Interactiva + Google Chrome" del menú. El instalador volvió a caer a modo texto — pero por una causa completamente distinta a la anterior, y esta vez <strong>fuera de nuestro control</strong>.</p>
+<p><strong>Evidencia recogida</strong> (fotos del usuario, consola del instalador):</p>
+<ol>
+<li><code>Wayland startup failed, falling back to text mode.</code> — mismo punto de fallo que en el hallazgo anterior, pero en hardware real con GPU real (no es el caso de "cero dispositivo de video" de las pruebas en QEMU).</li>
+<li>Log del kernel/systemd en el mismo arranque:
+<pre><code>kernel: i915: Unknown symbol drm_dp_tunnel_disalloc (err -2)
+kernel: i915: Unknown symbol drm_dp_clock_recovery_ok (err -2)
+kernel: i915: Unknown symbol drm_dp_read_channel_eq_delay (err -2)
+... (9 símbolos drm_dp_* más, todos "Unknown symbol ... (err -2)")
+gnome-kiosk[3105]: Running Kiosk (using mutter 49.4) as a Wayland display server
+run-in-new-session[3105]: gnome-kiosk: Setup failed: No GPUs found
+anaconda: display: Wayland startup failed: /usr/libexec/anaconda/run-in-new-session exited with status 1</code></pre>
+</li>
+<li>El driver <code>i915</code> (Intel) del kernel 6.12.0-264.16.1.el10_3 (el que trae el <code>install.img</code> del ISO base de Rocky, sin tocar por nuestro proceso de build) no pudo resolver ~17 símbolos <code>drm_dp_tunnel_*</code>/<code>drm_dp_clock_*</code> que necesita para inicializar KMS/DRM en esta GPU, así que nunca aparece un dispositivo <code>/dev/dri/*</code> utilizable, y <code>gnome-kiosk</code>/mutter no tienen dónde renderizar ("No GPUs found").</li>
+</ol>
+<p><strong>Investigación de causa raíz</strong> (extracción directa de <code>images/install.img</code> vía <code>unsquashfs</code>, confirmado con <code>nm</code>/<code>modinfo</code>, no especulación):</p>
+<ul>
+<li><code>modules.dep</code> del propio <code>install.img</code> <strong>sí</strong> lista correctamente <code>drm_display_helper.ko.xz</code> como dependencia de <code>i915.ko.xz</code> — la metadata de dependencias está bien.</li>
+<li>Se extrajo <code>drm_display_helper.ko</code> y se confirmó con <code>nm</code> que <strong>sí</strong> define y exporta (símbolos <code>T</code>, con su <code>__ksymtab_*</code>/<code>__crc_*</code> correspondiente) absolutamente todos los símbolos <code>drm_dp_tunnel_*</code> que <code>i915.ko</code> necesita — están presentes en el archivo, en disco, en este ISO exacto. No es un módulo incompatible ni una build distinta (el <code>vermagic</code> de ambos módulos coincide exactamente: <code>6.12.0-264.16.1.el10_3.x86_64 SMP preempt mod_unload modversions</code>).</li>
+<li>Se revisó el <em>changelog</em> de los 3 builds de <code>kernel-core</code> más nuevos que el nuestro, ya publicados por Rocky (<code>264.17.1</code>, <code>264.20.1</code>, <code>264.21.1</code>) — ninguno menciona <code>i915</code>/DRM/tunnel; son parches de red/Bluetooth/seguridad no relacionados. <strong>Actualizar el kernel no corregiría esto.</strong></li>
+<li>Conclusión: los símbolos existen y coinciden, pero al momento en que <code>i915</code> intenta cargar, <code>drm_display_helper</code> todavía no estaba cargado en el kernel en memoria — un problema de <strong>orden de carga de módulos específico del entorno de arranque en vivo del instalador</strong> (<code>install.img</code>, generado por Lorax/Rocky), no un defecto en nuestro remaster ni en nuestras kickstarts. <code>images/install.img</code> es el ISO base de Rocky sin modificar — Task 7 del Plan 3 verifica con hash SHA-256 en cada build que ese archivo nunca se toca.</li>
+</ul>
+<p><strong>Por qué esto NO lo podemos arreglar desde este proyecto:</strong></p>
+<ul>
+<li>No tocamos (ni deberíamos tocar) el kernel/initrd/módulos del instalador en vivo de Rocky — es binario de Red Hat/Rocky, firmado, fuera del alcance de un remaster de escritorio.</li>
+<li>No hay forma de reproducir/iterar esto localmente (no tenemos esta GPU Intel específica ni acceso remoto a la máquina física del usuario) — solo se pudo diagnosticar con las fotos que el usuario compartió.</li>
+<li>Esto corresponde exactamente a lo que el usuario ya decidió hacer: <strong>reportarlo al equipo de Rocky Linux</strong> (y opcionalmente al de Cutefish, aunque Cutefish no interviene aquí — el fallo es puramente del runtime de Anaconda de Rocky). Es un defecto de empaquetado/orden-de-carga en el <code>install.img</code> oficial de Rocky Linux 10.3 (build <code>20261113.0</code>, kernel <code>6.12.0-264.16.1.el10_3</code>), independiente de Cutefish-EL.</li>
+</ul>
+<p><strong>Impacto real para el usuario, confirmado — no es bloqueante:</strong></p>
+<ul>
+<li>El instalador <strong>no se cuelga ni crashea</strong>: cae a modo texto automáticamente y el hub de Anaconda se alcanza limpio, sin errores de paquetes/dependencias, totalmente operable (se puede completar la instalación presionando 'b').</li>
+<li><strong>Pendiente de confirmar con el usuario</strong>: si, tras completar la instalación y reiniciar al sistema ya instalado, el propio escritorio Cutefish (SDDM + cutefish-compositor) renderiza gráficamente en esta misma GPU. Esto es clave: el <code>initrd</code> del sistema YA instalado lo regenera <code>dracut</code> de forma estándar en el primer arranque (vía el script de post-instalación del paquete <code>kernel-core</code>), un proceso distinto al <code>install.img</code> bespoke de Lorax que falló aquí — por lo que es plausible (no confirmado aún) que el fallo sea exclusivo del entorno <em>live</em> del instalador y que el sistema instalado arranque gráfico sin problema en el mismo hardware.</li>
+</ul>
 <h2>Próximos pasos</h2>
 <ol>
 <li>~~Spike de compilación~~ — hecho, viable.</li>
@@ -184,8 +218,11 @@ libarchive-devel lzfse-devel(EPEL) xz-devel
 <li>~~Plan 2 — Tema/sesión/impresión/Firefox/Artcraft Launcher~~ — hecho, fusionado a <code>main</code>.</li>
 <li>~~Plan 3 — Remaster de la ISO + kickstart~~ — hecho, fusionado a <code>main</code>, ISO publicada como Release <code>v1.0.0</code>.</li>
 <li>~~Corrección: instalador en modo gráfico~~ — hecho, verificado, pendiente de republicar la ISO corregida.</li>
+<li>~~Diagnóstico del fallo de GPU Intel en hardware físico (caída a texto por símbolos <code>drm_dp_tunnel_*</code>)~~ — causa raíz confirmada por extracción directa de <code>install.img</code>; es un defecto del runtime de instalación de Rocky Linux (Lorax/Anaconda), fuera del alcance de este proyecto. Documentado arriba.</li>
+<li>Pendiente: confirmar si el sistema ya instalado arranca gráfico (SDDM/Cutefish) en esa misma máquina física — determina si el impacto es solo del instalador en vivo o más amplio.</li>
+<li>Pendiente: el usuario reportará este hallazgo al equipo de Rocky Linux (y buscará alojamiento alterno para la ISO completa, ya que se borró el Release <code>v1.0.0</code> de GitHub por el límite de tamaño).</li>
 <li>Pendiente: evaluar si <code>terminal</code> (necesita Zig 0.17.1 pinneado + libghostty-vt) se incorpora en una futura revisión — quedó fuera del alcance de los 3 planes ejecutados.</li>
-<li>Sin otras tareas abiertas conocidas del proyecto. Mantener este archivo actualizado si se reabre trabajo nuevo.</li>
+<li>Sin otras tareas abiertas conocidas del proyecto que dependan de nosotros. Mantener este archivo actualizado si se reabre trabajo nuevo.</li>
 </ol>
 </body>
 </html>

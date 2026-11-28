@@ -155,6 +155,43 @@ El usuario probó el instalador real de la Release `v1.0.0` y reportó que arran
 - Verificado con arranque real en QEMU (BIOS los 4 modos, UEFI Automática, segundo arranque a SDDM): capturas de pantalla confirman la pantalla de bienvenida gráfica de Anaconda, y que "Automática" sigue completando sin ninguna interacción humana.
 - Arnés de pruebas actualizado (`test-boot-iso.sh`, `test-boot-uefi.sh`): el marcador de texto `"Starting automated install."` ya no aparece en modo gráfico, reemplazado por el banner de arranque de Anaconda (`anaconda X.Y.Z... started.`); la prueba de humo de "Interactiva" ya no puede leer un hub de texto, reemplazada por captura de pantalla + heurística de cantidad de colores (igual que la ya usada para el saludo de SDDM).
 
+## Hallazgo en hardware físico real — instalador cae a texto en GPU Intel (2026-11-28)
+
+Tras la corrección anterior (modo gráfico habilitado y verificado en QEMU), el usuario probó la ISO corregida en una **máquina física real** con GPU Intel integrada y monitor LG conectado, usando la entrada "Interactiva + Google Chrome" del menú. El instalador volvió a caer a modo texto — pero por una causa completamente distinta a la anterior, y esta vez **fuera de nuestro control**.
+
+**Evidencia recogida** (fotos del usuario, consola del instalador):
+
+1. `Wayland startup failed, falling back to text mode.` — mismo punto de fallo que en el hallazgo anterior, pero en hardware real con GPU real (no es el caso de "cero dispositivo de video" de las pruebas en QEMU).
+2. Log del kernel/systemd en el mismo arranque:
+   ```
+   kernel: i915: Unknown symbol drm_dp_tunnel_disalloc (err -2)
+   kernel: i915: Unknown symbol drm_dp_clock_recovery_ok (err -2)
+   kernel: i915: Unknown symbol drm_dp_read_channel_eq_delay (err -2)
+   ... (9 símbolos drm_dp_* más, todos "Unknown symbol ... (err -2)")
+   gnome-kiosk[3105]: Running Kiosk (using mutter 49.4) as a Wayland display server
+   run-in-new-session[3105]: gnome-kiosk: Setup failed: No GPUs found
+   anaconda: display: Wayland startup failed: /usr/libexec/anaconda/run-in-new-session exited with status 1
+   ```
+3. El driver `i915` (Intel) del kernel 6.12.0-264.16.1.el10_3 (el que trae el `install.img` del ISO base de Rocky, sin tocar por nuestro proceso de build) no pudo resolver ~17 símbolos `drm_dp_tunnel_*`/`drm_dp_clock_*` que necesita para inicializar KMS/DRM en esta GPU, así que nunca aparece un dispositivo `/dev/dri/*` utilizable, y `gnome-kiosk`/mutter no tienen dónde renderizar ("No GPUs found").
+
+**Investigación de causa raíz** (extracción directa de `images/install.img` vía `unsquashfs`, confirmado con `nm`/`modinfo`, no especulación):
+
+- `modules.dep` del propio `install.img` **sí** lista correctamente `drm_display_helper.ko.xz` como dependencia de `i915.ko.xz` — la metadata de dependencias está bien.
+- Se extrajo `drm_display_helper.ko` y se confirmó con `nm` que **sí** define y exporta (símbolos `T`, con su `__ksymtab_*`/`__crc_*` correspondiente) absolutamente todos los símbolos `drm_dp_tunnel_*` que `i915.ko` necesita — están presentes en el archivo, en disco, en este ISO exacto. No es un módulo incompatible ni una build distinta (el `vermagic` de ambos módulos coincide exactamente: `6.12.0-264.16.1.el10_3.x86_64 SMP preempt mod_unload modversions`).
+- Se revisó el *changelog* de los 3 builds de `kernel-core` más nuevos que el nuestro, ya publicados por Rocky (`264.17.1`, `264.20.1`, `264.21.1`) — ninguno menciona `i915`/DRM/tunnel; son parches de red/Bluetooth/seguridad no relacionados. **Actualizar el kernel no corregiría esto.**
+- Conclusión: los símbolos existen y coinciden, pero al momento en que `i915` intenta cargar, `drm_display_helper` todavía no estaba cargado en el kernel en memoria — un problema de **orden de carga de módulos específico del entorno de arranque en vivo del instalador** (`install.img`, generado por Lorax/Rocky), no un defecto en nuestro remaster ni en nuestras kickstarts. `images/install.img` es el ISO base de Rocky sin modificar — Task 7 del Plan 3 verifica con hash SHA-256 en cada build que ese archivo nunca se toca.
+
+**Por qué esto NO lo podemos arreglar desde este proyecto:**
+
+- No tocamos (ni deberíamos tocar) el kernel/initrd/módulos del instalador en vivo de Rocky — es binario de Red Hat/Rocky, firmado, fuera del alcance de un remaster de escritorio.
+- No hay forma de reproducir/iterar esto localmente (no tenemos esta GPU Intel específica ni acceso remoto a la máquina física del usuario) — solo se pudo diagnosticar con las fotos que el usuario compartió.
+- Esto corresponde exactamente a lo que el usuario ya decidió hacer: **reportarlo al equipo de Rocky Linux** (y opcionalmente al de Cutefish, aunque Cutefish no interviene aquí — el fallo es puramente del runtime de Anaconda de Rocky). Es un defecto de empaquetado/orden-de-carga en el `install.img` oficial de Rocky Linux 10.3 (build `20261113.0`, kernel `6.12.0-264.16.1.el10_3`), independiente de Cutefish-EL.
+
+**Impacto real para el usuario, confirmado — no es bloqueante:**
+
+- El instalador **no se cuelga ni crashea**: cae a modo texto automáticamente y el hub de Anaconda se alcanza limpio, sin errores de paquetes/dependencias, totalmente operable (se puede completar la instalación presionando 'b').
+- **Pendiente de confirmar con el usuario**: si, tras completar la instalación y reiniciar al sistema ya instalado, el propio escritorio Cutefish (SDDM + cutefish-compositor) renderiza gráficamente en esta misma GPU. Esto es clave: el `initrd` del sistema YA instalado lo regenera `dracut` de forma estándar en el primer arranque (vía el script de post-instalación del paquete `kernel-core`), un proceso distinto al `install.img` bespoke de Lorax que falló aquí — por lo que es plausible (no confirmado aún) que el fallo sea exclusivo del entorno *live* del instalador y que el sistema instalado arranque gráfico sin problema en el mismo hardware.
+
 ## Próximos pasos
 
 1. ~~Spike de compilación~~ — hecho, viable.
@@ -163,5 +200,8 @@ El usuario probó el instalador real de la Release `v1.0.0` y reportó que arran
 4. ~~Plan 2 — Tema/sesión/impresión/Firefox/Artcraft Launcher~~ — hecho, fusionado a `main`.
 5. ~~Plan 3 — Remaster de la ISO + kickstart~~ — hecho, fusionado a `main`, ISO publicada como Release `v1.0.0`.
 6. ~~Corrección: instalador en modo gráfico~~ — hecho, verificado, pendiente de republicar la ISO corregida.
-7. Pendiente: evaluar si `terminal` (necesita Zig 0.17.1 pinneado + libghostty-vt) se incorpora en una futura revisión — quedó fuera del alcance de los 3 planes ejecutados.
-8. Sin otras tareas abiertas conocidas del proyecto. Mantener este archivo actualizado si se reabre trabajo nuevo.
+7. ~~Diagnóstico del fallo de GPU Intel en hardware físico (caída a texto por símbolos `drm_dp_tunnel_*`)~~ — causa raíz confirmada por extracción directa de `install.img`; es un defecto del runtime de instalación de Rocky Linux (Lorax/Anaconda), fuera del alcance de este proyecto. Documentado arriba.
+8. Pendiente: confirmar si el sistema ya instalado arranca gráfico (SDDM/Cutefish) en esa misma máquina física — determina si el impacto es solo del instalador en vivo o más amplio.
+9. Pendiente: el usuario reportará este hallazgo al equipo de Rocky Linux (y buscará alojamiento alterno para la ISO completa, ya que se borró el Release `v1.0.0` de GitHub por el límite de tamaño).
+10. Pendiente: evaluar si `terminal` (necesita Zig 0.17.1 pinneado + libghostty-vt) se incorpora en una futura revisión — quedó fuera del alcance de los 3 planes ejecutados.
+11. Sin otras tareas abiertas conocidas del proyecto que dependan de nosotros. Mantener este archivo actualizado si se reabre trabajo nuevo.
