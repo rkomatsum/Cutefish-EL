@@ -374,6 +374,103 @@ FOE
             exit 1
         fi
         echo "    OK: ${LIVE_ROOT}/etc/selinux/config now reads SELINUX=permissive"
+
+        # Added after a reviewer caught, with a direct citation of this
+        # projects own design doc (Diseno-Plan4-Live-ISO.md), that the
+        # SELINUX=permissive change above is not scoped to the live
+        # session the way the comment above implies: Anaconadas own
+        # InstallFromImageTask (pyanaconda/modules/payloads/payload/
+        # live_image/installation.py, read directly out of this exact
+        # live-root) copies the live image onto every installed system
+        # with `rsync -pogAXtlHrDx` -- the "X" preserves xattrs, and nei-
+        # ther that rsync nor its fixed exclude list touch
+        # /etc/selinux/config -- so every Cutefish-EL system installed
+        # via liveinst from this ISO would silently ship permissive
+        # instead of Rockys normal enforcing, with nothing downstream
+        # checking for it. That is a real security-posture regression on
+        # the INSTALLED system, not just a live-session detail.
+        #
+        # Investigated (also read directly out of this live-root, not
+        # assumed) whether labelling live-root correctly at build time
+        # (Direction A: give the rootless-podman build real
+        # CAP_MAC_ADMIN) is feasible instead of this workaround: setting
+        # security.selinux xattrs requires the operation to happen in the
+        # SAME (initial) user namespace libselinux/the kernel use to
+        # resolve the running policy, not a namespaced one -- rootless
+        # podmans whole model (an unprivileged user mapped to UID 0 only
+        # inside its own user namespace) cannot satisfy that regardless of
+        # which capabilities are added to the container, so there is no
+        # cheap flag to flip here; the real fix would mean dropping
+        # rootless podman for this one step (genuinely privileged podman,
+        # or an equivalent real-root build step), which is a materially
+        # different build architecture change, not a Task 7 fix. Deferred,
+        # not attempted here.
+        #
+        # Direction B instead, and the one implemented: Anaconda already
+        # has a standard, generic (not kickstart-dependent) way to force
+        # the INSTALLED systems SELinux mode regardless of what the
+        # install source ships, read directly out of
+        # pyanaconda/modules/security/security.py,
+        # pyanaconda/modules/security/installation.py and
+        # pyanaconda/core/configuration/security.py in this live-root:
+        #   - SecurityService.install_with_tasks() ALWAYS schedules
+        #     ConfigureSELinuxTask(sysroot=..., selinux_mode=self.selinux)
+        #     for every install, regardless of payload type (DNF or live
+        #     image) -- the live-image install path is not special-cased
+        #     out of it.
+        #   - self.selinux defaults to SELinuxMode.DEFAULT (do nothing,
+        #     leave whatever /etc/selinux/config the payload shipped), and
+        #     is overridden either by a kickstart "selinux" command
+        #     (pyanaconda/startup_utils.py sets it from a kickstart, which
+        #     Plan 4 deliberately has none of) OR, independently of any
+        #     kickstart, from this products own anaconda.conf
+        #     [Security] selinux = <-1|0|1> value
+        #     (pyanaconda/startup_utils.py, line ~638: "if
+        #     conf.security.selinux != SELINUX_DEFAULT:
+        #     security_proxy.SELinux = conf.security.selinux" -- read
+        #     before any kickstart is even parsed).
+        #   - When not DEFAULT, ConfigureSELinuxTask.run() explicitly
+        #     rewrites the TARGET systems etc/selinux/config SELINUX= line
+        #     to match -- overriding whatever got rsynced onto the target,
+        #     unconditionally.
+        #   - Separately (and already unconditional, no fix needed):
+        #     pyanaconda/modules/boss/installation.py SetContextsTask
+        #     already runs restorecon on every install (any payload type)
+        #     against /boot, /dev, /etc, /lib64, /root, /usr/lib,
+        #     /usr/lib64, and most of /var -- its own docstring says this
+        #     exists precisely because "%post scripts... or Anaconda code
+        #     ... dont do labelling correctly". /usr/lib/systemd/systemd
+        #     (the real PID 1 binary on a modern systemd system) and
+        #     /etc are both covered, which is what this project needs
+        #     fixed for PID 1 itself to come up cleanly under enforcing.
+        # Fix: ship an Anaconda conf.d drop-in (a plain static file in
+        # live-root, same "bake it into the squashfs" pattern as every
+        # other live-session customisation here) setting
+        # [Security] selinux = 1 (pykickstart.constants.SELINUX_ENFORCING).
+        # This does not touch the live sessions own SELinux posture
+        # (still permissive, as set above -- the live squashfs/tmpfs-
+        # overlay session still cannot relabel itself the way a real
+        # install can, see the /.autorelabel discussion above) but makes
+        # every REAL install from this ISO come back out enforcing,
+        # through Anacondas own standard mechanism, with no kickstart and
+        # no Anaconda source changes.
+        echo "==> [Task 7 fix, round 2] Dropping an Anaconda conf.d override to force the INSTALLED system back to SELinux enforcing"
+        mkdir -p "${LIVE_ROOT}/etc/anaconda/conf.d"
+        cat > "${LIVE_ROOT}/etc/anaconda/conf.d/90-cutefish-el-selinux-enforcing.conf" << EOF
+# Cutefish-EL: force the INSTALLED system back to SELinux enforcing,
+# regardless of what the live image itself ships in /etc/selinux/config.
+# See the comment above the [Task 7 fix, round 2] step in
+# build/scripts/build-live-rootfs.sh for why this is needed and why it is
+# safe (Anaconda already restores file contexts on every install via
+# SetContextsTask before this setting takes effect).
+[Security]
+selinux = 1
+EOF
+        if ! grep -qxF "selinux = 1" "${LIVE_ROOT}/etc/anaconda/conf.d/90-cutefish-el-selinux-enforcing.conf"; then
+            echo "FATAL: 90-cutefish-el-selinux-enforcing.conf does not read selinux = 1 after being written" >&2
+            exit 1
+        fi
+        echo "    OK: ${LIVE_ROOT}/etc/anaconda/conf.d/90-cutefish-el-selinux-enforcing.conf written"
     '
 
 echo "==> Done. live-root is now Cutefish-EL at ${ISO_WORK}/live-root"
