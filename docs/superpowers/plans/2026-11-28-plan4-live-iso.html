@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plan 4: ISO Live basada en Rocky 10 Workstation — Implementation Plan</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1c1c1e; --muted: #6e6e73; --accent: #0a84ff;
+    --code-bg: #f2f2f7; --border: #e5e5ea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1e; --fg: #f2f2f7; --muted: #a1a1a6; --accent: #409cff;
+      --code-bg: #2c2c2e; --border: #3a3a3c; }
+  }
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    max-width: 860px; margin: 0 auto; padding: 24px 16px 64px;
+    line-height: 1.55;
+  }
+  h1 { font-size: 1.6em; border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
+  h2 { font-size: 1.3em; margin-top: 2em; color: var(--accent); }
+  h3 { font-size: 1.1em; margin-top: 2.2em; border-top: 1px solid var(--border); padding-top: 1em; }
+  code { background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; }
+  pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  ul, ol { padding-left: 1.4em; }
+  li { margin-bottom: 0.5em; }
+  p { margin: 0.9em 0; }
+  strong { color: var(--fg); }
+  em { color: var(--muted); }
+  blockquote { margin: 1em 0; padding: 0.4em 1em; border-left: 3px solid var(--accent);
+    background: var(--code-bg); border-radius: 0 6px 6px 0; }
+  blockquote p { margin: 0.3em 0; }
+  .step { list-style: none; margin-left: -1.4em; padding-left: 1.4em; }
+  .step > input { margin-right: 0.5em; }
+  .meta-label { font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>Plan 4: ISO Live basada en Rocky 10 Workstation — Implementation Plan</h1>
+
+<blockquote><p><strong>For agentic workers:</strong> REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (<code>- [ ]</code>) syntax for tracking.</p></blockquote>
+
+<p><strong>Goal:</strong> Replace Plan 3's Minimal-ISO kickstart pipeline with a single Cutefish-EL Live ISO derived from Rocky 10.3 Workstation: boot straight into a working Cutefish desktop (not GNOME), with "Instalar en el disco duro" (liveinst) as the only install path, creating a real user account through Anaconda's normal interactive flow.</p>
+
+<p><strong>Architecture:</strong> Extract the Workstation ISO's <code>LiveOS/squashfs.img</code>, swap GNOME/GDM for the already-built, signed Cutefish-EL package set + SDDM + Google Chrome via <code>dnf --installroot</code> in a throwaway chroot, adapt the live-session boot script (<code>livesys-gnome</code> → <code>livesys-cutefish</code>) so the live desktop autologs into Cutefish instead of GNOME, repack the squashfs, and remaster the ISO with <code>xorriso</code> (rebranded volume label/text, same hard-fail checksum discipline Plan 3 established).</p>
+
+<p><strong>Tech Stack:</strong> bash, podman (<code>cutefish-el-rpmbuild:latest</code> container, already built in Plan 1), dnf/rpm, squashfs-tools (<code>unsquashfs</code>/<code>mksquashfs</code>), xorriso, qemu-system-x86_64 (BIOS + OVMF/UEFI testing).</p>
+
+<p><strong>Spec:</strong> <code>Diseno-Plan4-Live-ISO.md</code> (this plan's design doc — read it first; it has the full rationale and the investigation that grounds every value below).</p>
+
+<h2>Global Constraints</h2>
+<ul>
+<li>Base ISO, pinned exactly (never <code>-latest.iso</code>): <code>Rocky-10.3-Workstation-x86_64-20261112.0.iso</code>, SHA-256 <code>6dc830628ebad69db65aa67b3eb3c3e249656186281933bed6936ae7c3b5a589</code>, size <code>1724100608</code> bytes. Download URL base: <code>https://download.rockylinux.org/pub/rocky/10.3/live/x86_64/</code>. Rocky-10 GPG key fingerprint (same key as Plan 3): <code>FC22 6859 C086 0BF0 DDB9 5B08 5B10 6C73 6FED FC85</code>.</li>
+<li><code>${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/cutefish-el/iso-work}</code> is where every large/disposable artifact lives (base ISO, extracted squashfs tree, repacked squashfs, output ISO, qcow2 test disks) — same convention Plan 3 used, kept outside the Nextcloud-synced project tree.</li>
+<li>Package set to install: exactly <code>build/manifests/cutefish-el-packages.txt</code> (unchanged from Plans 1-3) plus <code>google-chrome-stable</code> — all resolved from the already-signed CutefishEL repo + the already-vendored AppStream/CRB/EPEL runtime closure, no new RPM building or vendoring in this plan.</li>
+<li>GNOME removal set: computed and written down in <code>build/manifests/gnome-removal-set.txt</code> by Task 2 — never hand-typed into a later task. Every entry must be confirmed (via <code>dnf repoquery --installroot --whatrequires</code>) to have no remaining requirer outside the removal set itself before it's added to that file.</li>
+<li>SDDM is the only display manager, live and installed — <code>gdm</code> is removed with the rest of the GNOME set, never kept. <code>sddm</code> comes from the existing CutefishEL package manifest (already lists <code>sddm</code>).</li>
+<li>Live-session autologin is configured through SDDM's own mechanism (<code>/etc/sddm.conf.d/</code>), targeting the Wayland session shipped by <code>cutefish-core</code>: <code>/usr/share/wayland-sessions/cutefish-wayland.desktop</code>.</li>
+<li>Branding (same strings as Plan 3's kickstart <code>%post</code>, now applied by directly editing <code>/etc/os-release</code> inside the chroot instead of a kickstart post-script): <code>NAME="Cutefish-EL"</code>, <code>PRETTY_NAME="Cutefish-EL 10.3"</code>.</li>
+<li>ISO volume label (decided, must appear in exactly two places and they must match): the ISO9660 volume ID set by <code>xorriso -volid</code>, AND the <code>root=live:CDLABEL=...</code> kernel argument on all three entries of <code>boot/grub2/grub.cfg</code> — both set to <code>Rocky-10-3-Cutefish-Edition</code>. <code>/EFI/BOOT/grub.cfg</code> and <code>/EFI/rocky/grub.cfg</code> are untouched 111-byte stubs that <code>configfile</code> into <code>boot/grub2/grub.cfg</code> — there is no second copy to keep in sync (unlike Plan 3's Minimal ISO).</li>
+<li><code>images/</code>-equivalent boot-critical files (kernel, initrd, bootloader binaries under <code>/boot</code>, <code>/EFI</code>) are never touched except the one <code>grub.cfg</code> edit above — verified by re-hashing everything else untouched before/after, same hard-fail discipline as <code>build-iso.sh</code> in Plan 3.</li>
+<li>No kickstart-driven unattended install path ships to the end user — confirmed, user-decided (see design doc, Objetivos). A kickstart MAY be used internally, purely as test-harness automation to drive <code>liveinst</code> non-interactively in QEMU (passed as an extra boot parameter the test script adds itself, never baked into the shipped ISO's own GRUB menu).</li>
+<li>Plan 3's Minimal-ISO-specific scripts (<code>generate-kickstarts.sh</code>, <code>build-iso.sh</code>, <code>build-iso-all.sh</code>, <code>test-boot-iso.sh</code>, <code>test-boot-uefi.sh</code>, <code>test-second-boot.sh</code>) are deleted from the working tree in the last task — they stay in git history, not in <code>build/scripts/</code>.</li>
+</ul>
+
+<h2>Review Focus</h2>
+<ul>
+<li>A GNOME package surviving the swap under a different name (e.g. a <code>-libs</code>/<code>-common</code> split package not matching the <code>gnome-*</code>/<code>gdm</code> prefix search) — Task 2's <code>whatrequires</code> pass is grep-pattern-based first, so a reviewer should spot-check the final installed package list for any lingering <code>gnome</code>/<code>gdm</code>/<code>gtk3</code>-only-for-gnome-shell leftovers, not just trust the removal-set file blindly.</li>
+<li>The live desktop silently falling back to a text console or black screen because SDDM's autologin session name doesn't exactly match the installed <code>.desktop</code> file's basename — this class of "two values must match" bug has bitten this project twice already (Plan 3's GRUB default index, UEFI ESP partition).</li>
+<li><code>liveinst</code> launching into a crash or a blank window because something it depends on (a GNOME-only library, <code>gnome-initial-setup</code> itself) got removed along with GNOME — Task 2's dependency check should catch this, but Task 7's boot test is what actually proves it.</li>
+<li>The rebuilt <code>squashfs.img</code> growing enough to no longer fit the original <code>boot/grub2/grub.cfg</code>'s or <code>.treeinfo</code>-equivalent assumptions about image size/placement — verify the final ISO actually boots, don't just assume a bigger squashfs "just works."</li>
+<li>Google Chrome silently missing from the live session's app grid but present after install (or vice versa) — confirm presence in both the live squashfs and the post-install disk, not just one.</li>
+</ul>
+
+<h3>Task 1: Pin and verify the Rocky 10.3 Workstation base ISO</h3>
+<p><span class="meta-label">Files:</span></p>
+<ul>
+<li>Modify: <code>build/scripts/download-and-verify-iso.sh</code> (repoint it at the Workstation Live ISO; it already has the dual-SHA-256 + GPG-fingerprint verification logic from Plan 3, only the pinned constants change)</li>
+<li>Test: run the script itself (it's the verification)</li>
+</ul>
+<p><span class="meta-label">Interfaces:</span></p>
+<ul>
+<li>Consumes: nothing new — same <code>CUTEFISH_EL_ISO_WORK</code> convention</li>
+<li>Produces: <code>${CUTEFISH_EL_ISO_WORK}/Rocky-10.3-Workstation-x86_64-20261112.0.iso</code>, verified present and correct, for Task 3 to read</li>
+</ul>
+<ul>
+<li class="step"><input type="checkbox" disabled> <strong>Step 1: Update the pinned constants</strong>
+<p>Change <code>ISO_BASENAME</code>, the URL base path (<code>.../10.3/live/x86_64/</code> instead of <code>.../10.3/isos/x86_64/</code>), and the pinned SHA-256/size to the Global Constraints values above. Keep the rest of the script (dual checksum check: pinned + fresh <code>CHECKSUM</code>; GPG verification against a freshly-downloaded <code>RPM-GPG-KEY-Rocky-10</code> gated on the fingerprint) unchanged — it's base-ISO-agnostic already.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 2: Run it against the file already in <code>${CUTEFISH_EL_ISO_WORK}</code></strong>
+<p>Run: <code>bash build/scripts/download-and-verify-iso.sh</code><br>
+Expected: the file <code>Rocky-10-Workstation-x86_64-latest.iso</code> already present there has the exact pinned SHA-256 (<code>6dc830628ebad69db65aa67b3eb3c3e249656186281933bed6936ae7c3b5a589</code>, confirmed in this session already) — script should detect it, verify it, and (if the script's existing logic keys off basename) either accept it directly or you rename/re-fetch under the new pinned basename so later tasks have one unambiguous path to read. Either way, end state: <code>${CUTEFISH_EL_ISO_WORK}/Rocky-10.3-Workstation-x86_64-20261112.0.iso</code> exists and is verified.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 3: Commit</strong>
+<pre><code>git add build/scripts/download-and-verify-iso.sh
+git commit -m "build: pin and verify Rocky 10.3 Workstation Live ISO for Plan 4"</code></pre></li>
+</ul>
+
+<h3>Task 2: Compute and verify the GNOME→Cutefish package removal set</h3>
+<p><span class="meta-label">Files:</span></p>
+<ul>
+<li>Create: <code>build/scripts/compute-gnome-removal-set.sh</code></li>
+<li>Create (output of running it): <code>build/manifests/gnome-removal-set.txt</code></li>
+</ul>
+<p><span class="meta-label">Interfaces:</span></p>
+<ul>
+<li>Consumes: the verified base ISO from Task 1</li>
+<li>Produces: <code>build/manifests/gnome-removal-set.txt</code> (one package name per line, no comments — same format as <code>cutefish-el-packages.txt</code>), which Task 3 passes to <code>dnf remove</code> verbatim</li>
+</ul>
+<ul>
+<li class="step"><input type="checkbox" disabled> <strong>Step 1: Extract <code>LiveOS/squashfs.img</code> and list installed packages</strong>
+<p>Using the <code>cutefish-el-rpmbuild:latest</code> container (same pattern as Plan 3's <code>install.img</code> inspection): <code>xorriso -osirrox</code> extract <code>/LiveOS/squashfs.img</code>, then <code>unsquashfs -no-xattrs</code> it into <code>${CUTEFISH_EL_ISO_WORK}/live-root/</code>. Query <code>rpm --dbpath live-root/usr/lib/sysimage/rpm -qa</code> for the full package list (1303 packages, confirmed in this session).</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 2: Build the candidate removal list</strong>
+<p>Candidate = every package matching <code>^gnome-</code> or exactly <code>gdm</code> (33 <code>gnome-*</code> packages + <code>gdm</code> itself, confirmed in this session — do not re-derive from scratch, this is the known starting set from the design doc's own investigation, but DO re-run the query live against this exact ISO rather than hand-copying the list, in case the exact package set has drifted).</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 3: Verify no orphaned dependency</strong>
+<p>For each candidate package, run <code>dnf repoquery --installroot=live-root --whatrequires &lt;pkg&gt;</code> and confirm every requirer is ALSO in the candidate set (i.e. nothing outside the GNOME set depends on it). Anything that fails this check (a shared dependency something else also needs) is removed from the candidate list and logged with why, not silently dropped.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 4: Write <code>build/manifests/gnome-removal-set.txt</code></strong>
+<p>One package name per line, sorted, no comments — the final, verified list from Step 3.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 5: Commit</strong>
+<pre><code>git add build/scripts/compute-gnome-removal-set.sh build/manifests/gnome-removal-set.txt
+git commit -m "build: compute and verify the GNOME-to-Cutefish package removal set"</code></pre></li>
+</ul>
+
+<h3>Task 3: Build the customized live root filesystem</h3>
+<p><span class="meta-label">Files:</span></p>
+<ul><li>Create: <code>build/scripts/build-live-rootfs.sh</code></li></ul>
+<p><span class="meta-label">Interfaces:</span></p>
+<ul>
+<li>Consumes: <code>build/manifests/gnome-removal-set.txt</code> (Task 2), <code>build/manifests/cutefish-el-packages.txt</code> (Plans 1-3, unchanged), the signed CutefishEL repo + vendored AppStream/CRB/EPEL closure + Google Chrome RPM (all pre-existing, read-only in this task)</li>
+<li>Produces: <code>${CUTEFISH_EL_ISO_WORK}/live-root/</code> — a filesystem tree with GNOME/gdm removed and Cutefish+SDDM+Chrome installed, branding applied, ready for Task 4 to add live-session scripting to, and for Task 5 to repack into a new <code>squashfs.img</code></li>
+</ul>
+<ul>
+<li class="step"><input type="checkbox" disabled> <strong>Step 1: Remove the GNOME set</strong>
+<p><code>dnf --installroot=live-root remove -y $(cat build/manifests/gnome-removal-set.txt)</code>. Hard-fail if the command exits nonzero, or if any package from the removal set is still present afterward (<code>rpm -q</code> each one, expect "not installed").</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 2: Install the Cutefish set</strong>
+<p><code>dnf --installroot=live-root install -y</code> the union of <code>build/manifests/cutefish-el-packages.txt</code> and <code>google-chrome-stable</code>, pointed at the CutefishEL repo + vendored AppStream/CRB/EPEL closure (same repo URLs/GPG setup <code>vendor-appstream-crb-runtime.sh</code> and <code>sign-repo.sh</code> already produce — read their existing repo-pointing logic from <code>test-cleanroom-install.sh</code> rather than re-inventing it). Hard-fail if any package in the set is missing afterward.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 3: Enable SDDM, confirm GDM is gone</strong>
+<p><code>systemctl --root=live-root enable sddm.service</code>. Confirm <code>live-root/etc/systemd/system/display-manager.service</code> symlinks to <code>sddm.service</code>, and that <code>rpm -q gdm</code> against this root reports "not installed".</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 4: Apply branding</strong>
+<p>Edit <code>live-root/etc/os-release</code>: <code>NAME="Cutefish-EL"</code>, <code>PRETTY_NAME="Cutefish-EL 10.3"</code> (same two <code>sed</code> substitutions Plan 3's kickstart <code>%post</code> used).</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 5: Commit</strong>
+<pre><code>git add build/scripts/build-live-rootfs.sh
+git commit -m "build: swap the live rootfs from GNOME to Cutefish-EL"</code></pre></li>
+</ul>
+
+<h3>Task 4: Adapt the live-session boot script (livesys-cutefish)</h3>
+<p><span class="meta-label">Files:</span></p>
+<ul>
+<li>Create (inside <code>live-root</code>, written by <code>build-live-rootfs.sh</code> from Task 3 — extend that script rather than adding a second one): the file <code>live-root/usr/libexec/livesys/sessions.d/livesys-cutefish</code></li>
+<li>Modify (same mechanism): <code>live-root/etc/sysconfig/livesys</code></li>
+</ul>
+<p><span class="meta-label">Interfaces:</span></p>
+<ul>
+<li>Consumes: <code>live-root/usr/libexec/livesys/sessions.d/livesys-gnome</code> (read as the reference to adapt from, not copied verbatim)</li>
+<li>Produces: a live session that autologs into Cutefish and shows the "Instalar en el disco duro" launcher, for Task 6/7 to boot-test</li>
+</ul>
+<ul>
+<li class="step"><input type="checkbox" disabled> <strong>Step 1: Write <code>/etc/sysconfig/livesys</code></strong>
+<p>Change the single line to <code>livesys_session="cutefish"</code>.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 2: Write <code>livesys-cutefish</code></strong>
+<p>Start from <code>livesys-gnome</code>'s content (already read in full during design) and keep only:</p>
+<ul>
+<li>the autologin setup, retargeted to SDDM: write <code>live-root/etc/sddm.conf.d/zz-cutefish-autologin.conf</code> with <code>[Autologin]</code> / <code>User=liveuser</code> / <code>Session=cutefish-wayland.desktop</code> (confirm this matches the exact fields SDDM's own config schema expects — check the <code>sddm</code> package's own example conf if the default <code>conf.d</code> format differs).</li>
+<li>making <code>liveinst.desktop</code> visible: the same <code>sed -i -e 's/NoDisplay=true/NoDisplay=false/'</code> plus the <code>mv ... anaconda.desktop</code> Fedora/GNOME-Shell-dash compatibility step is GNOME-Shell-specific — confirm whether Cutefish's Artcraft Launcher discovers <code>.desktop</code> files by generic XDG rules (in which case the rename is unnecessary, just the <code>NoDisplay</code> flip) or needs its own equivalent step; decide based on how Artcraft Launcher actually enumerates apps (check its own source/config from Plan 2).</li>
+<li>the polkit rule allowing <code>liveuser</code> to launch <code>liveinst</code> without re-authenticating (copy verbatim, it's desktop-agnostic).</li>
+</ul>
+<p>Drop: the <code>gnome-initial-setup</code>/<code>anaconda</code> spoke-suppression block, the GNOME Shell favorite-apps schema override, the Fedora/GNOME welcome-screen block — none of these apply without GNOME, and suppressing Anaconda's Network/Password/User spokes is explicitly NOT wanted here (Global Constraints: normal interactive user-account creation).</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 3: Verify the script is syntactically valid and wired up</strong>
+<p><code>bash -n live-root/usr/libexec/livesys/sessions.d/livesys-cutefish</code>. Confirm <code>livesys-main</code>'s existing sourcing logic (<code>. sessions.d/livesys-${livesys_session}</code>) will find it given the Step 1 change — no edit to <code>livesys-main</code> itself should be needed.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 4: Commit</strong>
+<pre><code>git add build/scripts/build-live-rootfs.sh
+git commit -m "build: add livesys-cutefish live-session autologin/launcher script"</code></pre></li>
+</ul>
+
+<h3>Task 5: Repack the squashfs and remaster the ISO</h3>
+<p><span class="meta-label">Files:</span></p>
+<ul><li>Create: <code>build/scripts/build-live-iso.sh</code></li></ul>
+<p><span class="meta-label">Interfaces:</span></p>
+<ul>
+<li>Consumes: <code>live-root/</code> (Tasks 3-4), the verified base ISO (Task 1)</li>
+<li>Produces: <code>${CUTEFISH_EL_ISO_WORK}/out/Cutefish-EL-10.3-Live-x86_64.iso</code></li>
+</ul>
+<ul>
+<li class="step"><input type="checkbox" disabled> <strong>Step 1: Repack the squashfs</strong>
+<p><code>mksquashfs live-root squashfs.img -comp xz</code> (match the original's compression type — confirmed <code>xz</code> — and block size <code>1048576</code>, both read from the original <code>squashfs.img</code>'s own header in this session). Hard-fail if <code>unsquashfs -s</code> on the new file doesn't report the same compression/block size as the original.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 2: Patch <code>boot/grub2/grub.cfg</code>'s branding</strong>
+<p>Copy <code>boot/grub2/grub.cfg</code> out, replace every <code>CDLABEL=Rocky-10-3-Workstation</code> with <code>CDLABEL=Rocky-10-3-Cutefish-Edition</code>, and any human-visible menu title text that says "Rocky-Workstation-Live" with a Cutefish-EL equivalent (keep <code>--class fedora --class gnu-linux --class gnu --class os</code> untouched — cosmetic GRUB theming hints, not load-bearing). Hard-fail if the count of <code>CDLABEL=Rocky-10-3-Cutefish-Edition</code> afterward isn't exactly 3 (one per menu entry).</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 3: Remaster with xorriso</strong>
+<p>Same recipe shape as Plan 3's <code>build-iso.sh</code> (<code>-indev &lt;base ISO&gt; -outdev &lt;out ISO&gt; -boot_image any replay -map &lt;tree with the new squashfs.img and patched grub.cfg&gt; / -volid Rocky-10-3-Cutefish-Edition -compliance no_emul_toc -commit</code>). Investigate during implementation whether this media's hybrid BIOS+UEFI+GPT boot image (confirmed present, same El-Torito/GPT style as the Minimal ISO) has the same "appended GPT ESP is an independent raw copy" trap Plan 3 hit — if <code>images/efiboot.img</code>-equivalent exists here, apply the same <code>-append_partition</code> re-derivation fix proactively rather than discovering it via a failed USB+UEFI test.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 4: Verify boot-critical files untouched, volume ID correct</strong>
+<p>Re-hash every file under <code>/boot</code> and <code>/EFI</code> except the one edited <code>grub.cfg</code> against the base ISO and assert byte-identical. Assert the output ISO's volume ID is exactly <code>Rocky-10-3-Cutefish-Edition</code>.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 5: Commit</strong>
+<pre><code>git add build/scripts/build-live-iso.sh
+git commit -m "build: remaster the Cutefish-EL Live ISO with xorriso"</code></pre></li>
+</ul>
+
+<h3>Task 6: Build orchestrator</h3>
+<p><span class="meta-label">Files:</span></p>
+<ul><li>Create: <code>build/scripts/build-live-iso-all.sh</code></li></ul>
+<p><span class="meta-label">Interfaces:</span></p>
+<ul>
+<li>Consumes: Tasks 1, 2, 3/4, 5's scripts</li>
+<li>Produces: one command that runs the whole pipeline end to end</li>
+</ul>
+<ul>
+<li class="step"><input type="checkbox" disabled> <strong>Step 1: Write the orchestrator</strong>
+<p>Thin wrapper calling, in order: <code>download-and-verify-iso.sh</code> → <code>compute-gnome-removal-set.sh</code> → <code>build-live-rootfs.sh</code> → <code>build-live-iso.sh</code>. Same style as Plan 3's <code>build-iso-all.sh</code> (no new logic, just sequencing with hard-fail on any step's nonzero exit).</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 2: Run it end to end once</strong>
+<p>Run: <code>bash build/scripts/build-live-iso-all.sh</code><br>
+Expected: completes with the final ISO present at <code>${CUTEFISH_EL_ISO_WORK}/out/Cutefish-EL-10.3-Live-x86_64.iso</code>.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 3: Commit</strong>
+<pre><code>git add build/scripts/build-live-iso-all.sh
+git commit -m "build: add the Plan 4 end-to-end build orchestrator"</code></pre></li>
+</ul>
+
+<h3>Task 7: QEMU boot test — live desktop reaches Cutefish</h3>
+<p><span class="meta-label">Files:</span></p>
+<ul><li>Create: <code>build/scripts/test-live-boot.sh</code></li></ul>
+<p><span class="meta-label">Interfaces:</span></p>
+<ul>
+<li>Consumes: the final ISO (Task 6)</li>
+<li>Produces: pass/fail evidence (serial log + screendump), no lasting state</li>
+</ul>
+<ul>
+<li class="step"><input type="checkbox" disabled> <strong>Step 1: Boot the ISO in QEMU (BIOS)</strong>
+<p><code>-M pc -accel kvm -cpu host -vga virtio -monitor unix:...,server,nowait -serial file:... -cdrom &lt;iso&gt; -boot order=d</code> (same proven flags from Plan 3's test harnesses — <code>-vga virtio</code> is load-bearing here too, same reasoning as before: a real display device must exist for the compositor, and this is now also true for the already-running live desktop, not just an installer-spawned one).</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 2: Wait a generous fixed budget, then screendump</strong>
+<p>Reuse the colour-count heuristic (<code>SCREEN_MIN_COLOURS=1000</code>, <code>near_black_pct &lt;= 90</code>) from <code>test-second-boot.sh</code>/the fixed <code>test-boot-iso.sh</code> to confirm a real graphical screen rendered (not a blank/text console).</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 3: Confirm no GNOME, confirm SDDM</strong>
+<p>Check the serial log for <code>Started sddm.service</code> and absence of any <code>gdm</code>/<code>gnome-shell</code> unit activation. (Exact marker strings: discover empirically from a real run rather than guessing — write them into the script's own header comment once confirmed, same documentation style as Plan 3's test scripts.)</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 4: Commit</strong>
+<pre><code>git add build/scripts/test-live-boot.sh
+git commit -m "test: verify the Live ISO boots to a graphical Cutefish desktop"</code></pre></li>
+</ul>
+
+<h3>Task 8: Full liveinst install + second-boot test</h3>
+<p><span class="meta-label">Files:</span></p>
+<ul><li>Create: <code>build/scripts/test-live-install.sh</code></li></ul>
+<p><span class="meta-label">Interfaces:</span></p>
+<ul>
+<li>Consumes: the final ISO (Task 6)</li>
+<li>Produces: an installed qcow2 disk + pass/fail evidence</li>
+</ul>
+<ul>
+<li class="step"><input type="checkbox" disabled> <strong>Step 1: Drive <code>liveinst</code> to completion non-interactively, for testing only</strong>
+<p>Investigate the least invasive way to automate the normally-GUI <code>liveinst</code> flow for a repeatable test (candidates: a kickstart passed via an extra <code>inst.ks=</code> boot argument the test script itself appends at QEMU boot time — never baked into the shipped ISO's GRUB menu, see Global Constraints — that answers partitioning/user/network so the install completes unattended; or a scripted-input/VNC-driven approach if kickstart injection turns out not to apply cleanly to <code>liveinst</code>'s invocation path). Whichever approach, it must create a real user account (not skip that spoke), matching what a human would get.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 2: Verify the installed disk</strong>
+<p>Offline <code>guestfish</code> inspection (same technique as Plan 3): confirm no <code>gnome-*</code>/<code>gdm</code> packages present, <code>sddm</code> present and enabled, <code>google-chrome-stable</code> present, <code>/etc/os-release</code> branded correctly, the new user account exists, root is disabled by default (Anaconda's normal behavior, per Global Constraints).</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 3: Second boot — reaches SDDM graphical greeter</strong>
+<p>Boot the installed disk directly (no <code>-cdrom</code>), same screendump + colour-heuristic technique as Plan 3's <code>test-second-boot.sh</code>, confirm a real graphical SDDM greeter renders.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 4: Commit</strong>
+<pre><code>git add build/scripts/test-live-install.sh
+git commit -m "test: verify liveinst install and second boot to SDDM"</code></pre></li>
+</ul>
+
+<h3>Task 9: UEFI boot test</h3>
+<p><span class="meta-label">Files:</span></p>
+<ul><li>Create: <code>build/scripts/test-live-boot-uefi.sh</code></li></ul>
+<p><span class="meta-label">Interfaces:</span></p>
+<ul>
+<li>Consumes: the final ISO (Task 6), OVMF firmware</li>
+<li>Produces: pass/fail evidence</li>
+</ul>
+<ul>
+<li class="step"><input type="checkbox" disabled> <strong>Step 1: Boot the ISO under OVMF</strong>
+<p>Same OVMF-detection and QEMU-flags pattern as Plan 3's <code>test-boot-uefi.sh</code> (<code>-M q35 -bios &lt;OVMF_PATH&gt; -vga virtio</code>), booting the live desktop (not an install) this time.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 2: Confirm the live desktop renders (reuse Task 7's heuristic)</strong></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 3: Commit</strong>
+<pre><code>git add build/scripts/test-live-boot-uefi.sh
+git commit -m "test: verify the Live ISO boots to Cutefish under UEFI/OVMF"</code></pre></li>
+</ul>
+
+<h3>Task 10: Retire Plan 3's pipeline, update docs</h3>
+<p><span class="meta-label">Files:</span></p>
+<ul>
+<li>Delete: <code>build/scripts/generate-kickstarts.sh</code>, <code>build/scripts/build-iso.sh</code>, <code>build/scripts/build-iso-all.sh</code>, <code>build/scripts/test-boot-iso.sh</code>, <code>build/scripts/test-boot-uefi.sh</code>, <code>build/scripts/test-second-boot.sh</code></li>
+<li>Modify: <code>build/README.md</code>, <code>Estado.md</code>, <code>Estado.html</code></li>
+</ul>
+<p><span class="meta-label">Interfaces:</span></p>
+<ul>
+<li>Consumes: nothing (documentation/cleanup task, last in the plan)</li>
+<li>Produces: a working tree where only the Plan 4 pipeline exists</li>
+</ul>
+<ul>
+<li class="step"><input type="checkbox" disabled> <strong>Step 1: Delete the retired scripts</strong>
+<p><code>git rm</code> the six files listed above — they stay reachable in git history (commit <code>6e36391</code> and earlier), never regenerated going forward.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 2: Rewrite <code>build/README.md</code></strong>
+<p>Replace the Plan 3 build/test instructions with the Plan 4 ones: <code>build-live-iso-all.sh</code> to build, <code>test-live-boot.sh</code> / <code>test-live-boot-uefi.sh</code> / <code>test-live-install.sh</code> to verify. Keep the existing disk-space-budget and KVM/OVMF/podman-requirements sections, updated for the new (likely larger) Live ISO size once Task 6 actually measures it.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 3: Update <code>Estado.md</code> / <code>Estado.html</code></strong>
+<p>Add a "Plan 4" section (same style as the existing Plan 1/2/3 sections) summarizing what changed and why, superseding the Plan 3 section's "pipeline actual" framing. Do not delete the Plan 3 history — it stays as a record of what was tried and why it was replaced.</p></li>
+<li class="step"><input type="checkbox" disabled> <strong>Step 4: Commit</strong>
+<pre><code>git add -A
+git commit -m "build: retire the Plan 3 Minimal-ISO pipeline in favor of Plan 4's Live ISO"</code></pre></li>
+</ul>
+
+</body>
+</html>
