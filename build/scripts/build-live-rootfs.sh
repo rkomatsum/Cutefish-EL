@@ -125,6 +125,17 @@ podman run --rm \
         echo "==> Importing the project public key into live-roots own rpmdb"
         rpm --root="${LIVE_ROOT}" --import /work/gpg/cutefish-el-release.asc
 
+        # Pre-import the Google Linux signing key (the key the google-chrome-stable
+        # postinstall would otherwise try to import). Its scriptlet attempts
+        # this import mid-dnf-transaction, which fails on the rpmdb lock and
+        # leaves the key missing. Importing here, before the transaction,
+        # makes the scriptlet see NEED_KEYS=0 and skip its nested import.
+        # The key is the one embedded in the SHA-256-pinned Chrome RPM
+        # (build/gpg/google-linux-signing-key.asc, fingerprint
+        # EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796).
+        echo "==> Importing the Google Linux signing key into live-root own rpmdb"
+        rpm --root="${LIVE_ROOT}" --import /work/gpg/google-linux-signing-key.asc
+
         echo "==> Enabling crb (needed by the Cutefish-EL set, same as test-cleanroom-install.sh)"
         dnf --installroot="${LIVE_ROOT}" config-manager --set-enabled crb
 
