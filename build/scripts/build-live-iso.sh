@@ -67,19 +67,30 @@
 # /boot/x86_64/loader/eltorito.img (the El Torito BIOS boot image itself,
 # options "boot-info-table grub2-boot-info") is NOT byte-identical between
 # base and output ISO even though this script never touches it. `cmp -l`
-# + `od` show exactly 3 small, fully explained, self-consistent regions
-# differ: its own embedded LBA field (bytes 12-15), the boot-info-table
-# checksum over the file's own bytes (which necessarily changes because
-# the LBA field it covers changed), and a GRUB-specific secondary
-# self-location pointer at byte 2548 that shifts by precisely the LBA
-# delta. This is `-boot_image any replay` correctly re-patching the boot
-# image's self-description to match its new position in the relaid-out
-# ISO -- required for GRUB's own embedded bootstrap to find its
-# continuation code, not corruption. Step 4 verifies this file via those
-# 3 specific fields (asserting the LBA field matches xorriso's own
-# `-report_el_torito` LBA, and the secondary pointer's delta matches the
-# LBA delta exactly) instead of a blanket byte-for-byte comparison, and
-# still hard-fails on any OTHER byte differing.
+# + `od` show exactly 3 small regions differ, all of them GRUB2's own
+# documented self-location metadata (grub2_boot_info patching): the
+# file's own embedded LBA field (bytes 12-15), the El Torito
+# boot-info-table checksum (bytes 20-23, the 32-bit sum of all the
+# 32-bit LE words of the file from byte 64 onward -- necessarily
+# different once the LBA field earlier in the file changes), and a
+# GRUB-specific secondary self-location pointer at byte 2548 whose
+# documented meaning is `(this file's own El Torito LBA * 4) + 5`. This
+# is `-boot_image any replay` correctly re-patching the boot image's
+# self-description to match its new position in the relaid-out ISO --
+# required for GRUB's own embedded bootstrap to find its continuation
+# code, not corruption. Step 4 verifies this file by recomputing the
+# checksum and the `lba*4+5` self-pointer formula independently for
+# BOTH the base and the output copy (an absolute correctness assertion,
+# not just "the two differ from each other as expected" -- this would
+# also catch a base ISO whose own field was already wrong) instead of a
+# blanket byte-for-byte comparison, and still hard-fails on any OTHER
+# byte differing.
+#
+# Step 4 also checks BOTH places this project's own earlier investigation
+# (and Plan 3's build-iso.sh, for its own base ISO) found a copy of the
+# appended-ESP's embedded FAT image: the El Torito boot catalog's UEFI
+# entry AND the appended GPT partition. Both are asserted, independently,
+# to still carry the same content as the base ISO's own copies.
 #
 # Step 0 below re-derives and hard-fails on every one of those findings
 # against the actual base ISO at build time (GPT ESP type GUID, embedded
@@ -165,8 +176,12 @@ podman run --rm \
         set -euo pipefail
 
         echo "==> Ensuring xorriso, squashfs-tools, mtools and dosfstools are installed" >&2
-        if ! command -v xorriso >/dev/null 2>&1 || ! command -v mksquashfs >/dev/null 2>&1; then
+        if ! command -v xorriso >/dev/null 2>&1 || ! command -v mksquashfs >/dev/null 2>&1 || ! command -v mcopy >/dev/null 2>&1; then
             dnf -y install xorriso squashfs-tools mtools dosfstools >/dev/null
+        fi
+        if ! command -v mcopy >/dev/null 2>&1; then
+            echo "FATAL: mcopy (mtools) is still not available after the install attempt -- cannot inspect the appended ESP/embedded FAT image" >&2
+            exit 1
         fi
 
         BASE="/iso-work/${BASE_ISO_BASENAME}"
@@ -205,6 +220,30 @@ podman run --rm \
         echo "    base ISO GPT partition 2 (Appended2): start=${ESP_START} size=${ESP_SIZE} (512-byte sectors), type=${ESP_TYPE} (ESP) -- appended GPT ESP confirmed present" >&2
 
         dd if="${BASE}" of="${TMP}/esp.img" bs=512 skip="${ESP_START}" count="${ESP_SIZE}" status=none
+        BASE_ESP_SHA="$(sha256sum "${TMP}/esp.img" | cut -d" " -f1)"
+
+        # The appended GPT ESP is only ONE of the two places this exact
+        # embedded FAT image is used (the other being the hidden El Torito
+        # UEFI boot catalog entry -- Plan 3 build-iso.sh checked BOTH for
+        # its own base ISO). Confirm they really are the same content in
+        # THIS base ISO before trusting either of them, field-parsed (not
+        # literal-column-matched) so this does not silently break if
+        # xorriso ever changes its report column widths.
+        BASE_ELTORITO_REPORT="$(xorriso -indev "${BASE}" -report_el_torito plain 2>/dev/null)"
+        BASE_UEFI_ELTORITO_LDSIZ="$(awk "\$4==\"img\" && \$6==\"2\" && \$7==\"UEFI\" {print \$12}" <<<"${BASE_ELTORITO_REPORT}")"
+        BASE_UEFI_ELTORITO_LBA="$(awk "\$4==\"img\" && \$6==\"2\" && \$7==\"UEFI\" {print \$13}" <<<"${BASE_ELTORITO_REPORT}")"
+        if [[ -z "${BASE_UEFI_ELTORITO_LBA}" || -z "${BASE_UEFI_ELTORITO_LDSIZ}" ]]; then
+            echo "FATAL: could not locate the El Torito UEFI boot image entry in ${BASE} via -report_el_torito plain" >&2
+            exit 1
+        fi
+        dd if="${BASE}" of="${TMP}/base-uefi-eltorito.img" bs=512 skip="$(( BASE_UEFI_ELTORITO_LBA * 4 ))" count="${BASE_UEFI_ELTORITO_LDSIZ}" status=none
+        BASE_UEFI_ELTORITO_SHA="$(sha256sum "${TMP}/base-uefi-eltorito.img" | cut -d" " -f1)"
+        if [[ "${BASE_UEFI_ELTORITO_SHA}" != "${BASE_ESP_SHA}" ]]; then
+            echo "FATAL: base ISO'"'"'s El Torito UEFI boot image (sha256 ${BASE_UEFI_ELTORITO_SHA}) is not the same content as its appended GPT ESP (sha256 ${BASE_ESP_SHA}) -- the two supposed copies of the embedded FAT image have already diverged in the base ISO itself" >&2
+            exit 1
+        fi
+        echo "    OK: base ISO'"'"'s El Torito UEFI boot image and appended GPT ESP are the same content (sha256 ${BASE_ESP_SHA})" >&2
+
         export MTOOLS_SKIP_CHECK=1
         if ! mcopy -n -i "${TMP}/esp.img" ::/EFI/BOOT/grub.cfg "${TMP}/esp-efiboot-grub.cfg" 2>/dev/null; then
             echo "FATAL: the appended ESP does not contain EFI/BOOT/grub.cfg -- the investigation this script'"'"'s header comment documents no longer holds for this base ISO. Investigate before trusting this build (the Plan 3 mtools -append_partition re-derivation fix is likely required now)." >&2
@@ -329,23 +368,28 @@ podman run --rm \
         # "grub2-boot-info" mean: the BIOS boot image carries a
         # self-description of where it was loaded from, which must stay
         # correct for the embedded GRUB bootstrap to find its own
-        # continuation code). Verified directly on this exact pair of
-        # files (base vs. this run output) via `cmp -l` + `od`: only 3
-        # small, fully explained regions ever differ --
+        # continuation code). `cmp -l` + `od` show only 3 small regions
+        # ever differ between base and output, all 3 being GRUB2 own
+        # documented self-location fields, each verified below as an
+        # ABSOLUTE correctness assertion against EACH file independently
+        # (not merely "the two differ from each other as expected" --
+        # that would miss a base ISO whose own field was already wrong):
         #   - bytes[12:16) (0-based) -- the file own LBA (El Torito
-        #     "boot info table" field 2). Confirmed equal to the LBA
+        #     "boot info table" field 2). Must equal the real LBA
         #     xorriso own `-report_el_torito plain` reports for this
-        #     exact file, in BOTH the base and the output ISO.
-        #   - bytes[20:24) -- the El Torito boot-info-table checksum,
-        #     which necessarily changes because it is computed over the
-        #     file own bytes, which include the just-patched LBA field.
+        #     exact file, independently in the base AND the output ISO.
+        #   - bytes[20:24) -- the El Torito boot-info-table checksum:
+        #     the 32-bit sum of all 32-bit little-endian words of the
+        #     file from byte 64 onward. Recomputed and asserted equal to
+        #     the stored value, independently in each file (this is
+        #     exactly what the manual investigation behind this comment
+        #     confirmed by hand; the script now does it itself).
         #   - bytes[2548:2552) -- a GRUB-specific secondary self-location
         #     pointer (beyond the generic El Torito boot-info-table;
         #     this is what the "grub2-boot-info" option additionally
-        #     patches). Confirmed to shift by EXACTLY
-        #     (base_lba - out_lba) * 4 -- i.e. the same LBA delta
-        #     converted from 2048-byte El Torito sectors to the 512-byte
-        #     sectors this secondary field is expressed in.
+        #     patches), whose documented meaning is
+        #     `(this file own El Torito LBA * 4) + 5`. Asserted against
+        #     that formula, independently in each file.
         # Every other byte of the file, including the El Torito PVD-LBA
         # field (bytes[8:12), always 16) and the file-length field
         # (bytes[16:20)), is required to be identical below -- a
@@ -361,8 +405,8 @@ podman run --rm \
             exit 1
         fi
 
-        BASE_ELTORITO_LBA="$(xorriso -indev "${BASE}" -report_el_torito plain 2>/dev/null | grep "El Torito boot img :   1  BIOS" | awk "{print \$NF}")"
-        OUT_ELTORITO_LBA="$(xorriso -indev "${OUT}" -report_el_torito plain 2>/dev/null | grep "El Torito boot img :   1  BIOS" | awk "{print \$NF}")"
+        BASE_ELTORITO_LBA="$(awk "\$4==\"img\" && \$6==\"1\" && \$7==\"BIOS\" {print \$13}" <<<"$(xorriso -indev "${BASE}" -report_el_torito plain 2>/dev/null)")"
+        OUT_ELTORITO_LBA="$(awk "\$4==\"img\" && \$6==\"1\" && \$7==\"BIOS\" {print \$13}" <<<"$(xorriso -indev "${OUT}" -report_el_torito plain 2>/dev/null)")"
         if [[ -z "${BASE_ELTORITO_LBA}" || -z "${OUT_ELTORITO_LBA}" ]]; then
             echo "FATAL: could not read the El Torito BIOS boot image LBA from base or output ISO" >&2
             exit 1
@@ -375,17 +419,62 @@ podman run --rm \
             exit 1
         fi
 
-        BASE_SELFPTR="$(od -An -tu4 -j 2548 -N 4 "${BASE_ELTORITO}" | tr -d " ")"
-        OUT_SELFPTR="$(od -An -tu4 -j 2548 -N 4 "${OUT_ELTORITO}" | tr -d " ")"
-        EXPECTED_SELFPTR_DELTA="$(( (BASE_ELTORITO_LBA - OUT_ELTORITO_LBA) * 4 ))"
-        ACTUAL_SELFPTR_DELTA="$(( BASE_SELFPTR - OUT_SELFPTR ))"
-        if [[ "${ACTUAL_SELFPTR_DELTA}" -ne "${EXPECTED_SELFPTR_DELTA}" ]]; then
-            echo "FATAL: ${ELTORITO_PATH}'"'"'s GRUB self-location pointer at byte 2548 did not shift by the expected amount (expected delta ${EXPECTED_SELFPTR_DELTA}, actual ${ACTUAL_SELFPTR_DELTA})" >&2
+        # Recompute the boot-info-table checksum (32-bit sum of all
+        # 32-bit LE words from byte 64 onward) and assert it independently
+        # against both files own stored checksum field.
+        cat > "${TMP}/bootinfo_checksum.py" <<"PYEOF"
+import struct, sys
+path = sys.argv[1]
+data = open(path, "rb").read()
+payload = data[64:]
+pad = (-len(payload)) % 4
+if pad:
+    payload = payload + b"\0" * pad
+total = 0
+for i in range(0, len(payload), 4):
+    total = (total + struct.unpack_from("<I", payload, i)[0]) & 0xFFFFFFFF
+print(total)
+PYEOF
+        BASE_COMPUTED_CKSUM="$(python3 "${TMP}/bootinfo_checksum.py" "${BASE_ELTORITO}")"
+        OUT_COMPUTED_CKSUM="$(python3 "${TMP}/bootinfo_checksum.py" "${OUT_ELTORITO}")"
+        BASE_FIELD_CKSUM="$(od -An -tu4 -j 20 -N 4 "${BASE_ELTORITO}" | tr -d " ")"
+        OUT_FIELD_CKSUM="$(od -An -tu4 -j 20 -N 4 "${OUT_ELTORITO}" | tr -d " ")"
+        if [[ "${BASE_COMPUTED_CKSUM}" -ne "${BASE_FIELD_CKSUM}" ]]; then
+            echo "FATAL: base ISO'"'"'s ${ELTORITO_PATH} boot-info-table checksum field (${BASE_FIELD_CKSUM}) does not match the recomputed checksum over its own content (${BASE_COMPUTED_CKSUM})" >&2
+            exit 1
+        fi
+        if [[ "${OUT_COMPUTED_CKSUM}" -ne "${OUT_FIELD_CKSUM}" ]]; then
+            echo "FATAL: output ISO'"'"'s ${ELTORITO_PATH} boot-info-table checksum field (${OUT_FIELD_CKSUM}) does not match the recomputed checksum over its own content (${OUT_COMPUTED_CKSUM})" >&2
             exit 1
         fi
 
+        # GRUB2 secondary self-location pointer: documented meaning is
+        # (this file own El Torito LBA * 4) + 5. Assert the formula
+        # directly against each file own real LBA, independently.
+        BASE_SELFPTR="$(od -An -tu4 -j 2548 -N 4 "${BASE_ELTORITO}" | tr -d " ")"
+        OUT_SELFPTR="$(od -An -tu4 -j 2548 -N 4 "${OUT_ELTORITO}" | tr -d " ")"
+        EXPECTED_BASE_SELFPTR="$(( BASE_ELTORITO_LBA * 4 + 5 ))"
+        EXPECTED_OUT_SELFPTR="$(( OUT_ELTORITO_LBA * 4 + 5 ))"
+        if [[ "${BASE_SELFPTR}" -ne "${EXPECTED_BASE_SELFPTR}" ]]; then
+            echo "FATAL: base ISO'"'"'s ${ELTORITO_PATH} GRUB self-location pointer (${BASE_SELFPTR}) does not equal lba*4+5 (${EXPECTED_BASE_SELFPTR}) for its own LBA ${BASE_ELTORITO_LBA}" >&2
+            exit 1
+        fi
+        if [[ "${OUT_SELFPTR}" -ne "${EXPECTED_OUT_SELFPTR}" ]]; then
+            echo "FATAL: output ISO'"'"'s ${ELTORITO_PATH} GRUB self-location pointer (${OUT_SELFPTR}) does not equal lba*4+5 (${EXPECTED_OUT_SELFPTR}) for its own LBA ${OUT_ELTORITO_LBA}" >&2
+            exit 1
+        fi
+
+        set +e
+        CMP_OUTPUT="$(cmp -l "${BASE_ELTORITO}" "${OUT_ELTORITO}" 2>&1)"
+        CMP_STATUS=$?
+        set -e
+        if [[ "${CMP_STATUS}" -gt 1 ]]; then
+            echo "FATAL: cmp -l exited with status ${CMP_STATUS} (an I/O error, not a simple content difference) comparing ${ELTORITO_PATH}: ${CMP_OUTPUT}" >&2
+            exit 1
+        fi
         BAD_BYTE=0
         while read -r POS1 _ _; do
+            [[ -z "${POS1}" ]] && continue
             POS0=$(( POS1 - 1 ))
             if   (( POS0 >= 12 && POS0 < 16 )); then :
             elif (( POS0 >= 20 && POS0 < 24 )); then :
@@ -394,11 +483,11 @@ podman run --rm \
                 echo "FATAL: ${ELTORITO_PATH} differs at byte offset ${POS0} (0-based) between base and output ISO -- outside the 3 known/explained self-location fields, this is unexplained and treated as corruption" >&2
                 BAD_BYTE=1
             fi
-        done < <(cmp -l "${BASE_ELTORITO}" "${OUT_ELTORITO}" || true)
+        done <<<"${CMP_OUTPUT}"
         if [[ "${BAD_BYTE}" -ne 0 ]]; then
             exit 1
         fi
-        echo "    OK: ${ELTORITO_PATH} differs only in its own LBA/checksum/GRUB-self-pointer fields (base LBA ${BASE_ELTORITO_LBA} -> out LBA ${OUT_ELTORITO_LBA}), all self-consistent; every other byte unchanged" >&2
+        echo "    OK: ${ELTORITO_PATH} LBA field, boot-info-table checksum, and GRUB self-pointer (lba*4+5) are all independently self-consistent in both base (LBA ${BASE_ELTORITO_LBA}) and output (LBA ${OUT_ELTORITO_LBA}); every other byte unchanged" >&2
         rm -f "${TMP}/verify/base/boot/x86_64/loader/eltorito.img" "${TMP}/verify/out/boot/x86_64/loader/eltorito.img"
 
         DIFF_OUTPUT="$(diff -rq "${TMP}/verify/base/boot" "${TMP}/verify/out/boot"; diff -rq "${TMP}/verify/base/EFI" "${TMP}/verify/out/EFI")" || true
@@ -431,12 +520,29 @@ podman run --rm \
         fi
         dd if="${OUT}" of="${TMP}/out-esp.img" bs=512 skip="${OUT_ESP_START}" count="${OUT_ESP_SIZE}" status=none
         OUT_ESP_SHA="$(sha256sum "${TMP}/out-esp.img" | cut -d" " -f1)"
-        BASE_ESP_SHA="$(sha256sum "${TMP}/esp.img" | cut -d" " -f1)"
         if [[ "${OUT_ESP_SHA}" != "${BASE_ESP_SHA}" ]]; then
             echo "FATAL: output ISO'"'"'s appended GPT ESP (sha256 ${OUT_ESP_SHA}) does not match the base ISO'"'"'s appended GPT ESP (sha256 ${BASE_ESP_SHA}) -- it should be an unmodified raw copy" >&2
             exit 1
         fi
         echo "    OK: output ISO'"'"'s appended GPT ESP is an unmodified raw copy of the base ISO'"'"'s own appended ESP (sha256 ${OUT_ESP_SHA})" >&2
+
+        # Also check the OTHER place this embedded FAT image lives: the
+        # El Torito boot catalog own UEFI entry (Plan 3 build-iso.sh
+        # checked both copies for its own base ISO; mirrored here).
+        OUT_ELTORITO_REPORT="$(xorriso -indev "${OUT}" -report_el_torito plain 2>/dev/null)"
+        OUT_UEFI_ELTORITO_LDSIZ="$(awk "\$4==\"img\" && \$6==\"2\" && \$7==\"UEFI\" {print \$12}" <<<"${OUT_ELTORITO_REPORT}")"
+        OUT_UEFI_ELTORITO_LBA="$(awk "\$4==\"img\" && \$6==\"2\" && \$7==\"UEFI\" {print \$13}" <<<"${OUT_ELTORITO_REPORT}")"
+        if [[ -z "${OUT_UEFI_ELTORITO_LBA}" || -z "${OUT_UEFI_ELTORITO_LDSIZ}" ]]; then
+            echo "FATAL: could not locate the El Torito UEFI boot image entry in ${OUT} via -report_el_torito plain" >&2
+            exit 1
+        fi
+        dd if="${OUT}" of="${TMP}/out-uefi-eltorito.img" bs=512 skip="$(( OUT_UEFI_ELTORITO_LBA * 4 ))" count="${OUT_UEFI_ELTORITO_LDSIZ}" status=none
+        OUT_UEFI_ELTORITO_SHA="$(sha256sum "${TMP}/out-uefi-eltorito.img" | cut -d" " -f1)"
+        if [[ "${OUT_UEFI_ELTORITO_SHA}" != "${BASE_ESP_SHA}" ]]; then
+            echo "FATAL: output ISO'"'"'s El Torito UEFI boot image (sha256 ${OUT_UEFI_ELTORITO_SHA}) does not match the base ISO'"'"'s appended ESP/El Torito UEFI content (sha256 ${BASE_ESP_SHA})" >&2
+            exit 1
+        fi
+        echo "    OK: output ISO'"'"'s El Torito UEFI boot image also matches (sha256 ${OUT_UEFI_ELTORITO_SHA}) -- both UEFI boot copies (catalog entry AND appended GPT ESP) carry the correct, unmodified content" >&2
 
         VOLUME_ID_LINE="$(xorriso -indev "${OUT}" -pvd_info 2>&1 | grep -i "^Volume [Ii]d" | head -1)"
         if [[ -z "${VOLUME_ID_LINE}" ]]; then
