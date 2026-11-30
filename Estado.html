@@ -210,19 +210,45 @@ anaconda: display: Wayland startup failed: /usr/libexec/anaconda/run-in-new-sess
 <li>El instalador <strong>no se cuelga ni crashea</strong>: cae a modo texto automáticamente y el hub de Anaconda se alcanza limpio, sin errores de paquetes/dependencias, totalmente operable (se puede completar la instalación presionando 'b').</li>
 <li><strong>Pendiente de confirmar con el usuario</strong>: si, tras completar la instalación y reiniciar al sistema ya instalado, el propio escritorio Cutefish (SDDM + cutefish-compositor) renderiza gráficamente en esta misma GPU. Esto es clave: el <code>initrd</code> del sistema YA instalado lo regenera <code>dracut</code> de forma estándar en el primer arranque (vía el script de post-instalación del paquete <code>kernel-core</code>), un proceso distinto al <code>install.img</code> bespoke de Lorax que falló aquí — por lo que es plausible (no confirmado aún) que el fallo sea exclusivo del entorno <em>live</em> del instalador y que el sistema instalado arranque gráfico sin problema en el mismo hardware.</li>
 </ul>
+<h2>Plan 4 — ISO Live basada en Rocky 10 Workstation (en curso, 2026-11-28 en adelante)</h2>
+<p>Ante los dos hallazgos del instalador gráfico del Plan 3 (el bug de <code>text</code>/modo gráfico, y el defecto de <code>i915</code>/Lorax en hardware físico — ambos arriba), el usuario propuso un cambio de arquitectura: en vez de remasterizar el ISO <em>Minimal</em> con kickstarts propios, partir del ISO <strong>Live</strong> de Rocky 10 Workstation (que arranca directo a un escritorio ya funcionando, con su compositor ya levantado por el camino estándar de arranque) y reemplazar GNOME por Cutefish dentro de ese <code>squashfs.img</code>. Diseño completo en <code>Diseno-Plan4-Live-ISO.md</code>, plan de implementación en <code>docs/superpowers/plans/2026-11-28-plan4-live-iso.md</code>, ejecutado con <code>subagent-driven-development</code>.</p>
+<p><strong>Decisiones del usuario para este plan:</strong></p>
+<ul>
+<li>Reemplazar por completo el pipeline del Plan 3 (no se mantiene en paralelo).</li>
+<li>Instalación siempre interactiva desde el escritorio en vivo (se abandona la vía desatendida por kickstart).</li>
+<li>Cuenta de usuario real (no <code>rootpw</code> sin usuario, como en el diseño anterior).</li>
+<li>Google Chrome instalado por defecto (ya no hay menú de GRUB para elegirlo).</li>
+<li>Volumen de la ISO renombrado a <code>Rocky-10-3-Cutefish-Edition</code>.</li>
+</ul>
+<p><strong>Progreso (Tareas 1-7 de 10, completas y revisadas):</strong></p>
+<ol>
+<li>ISO Workstation pineado y verificado (<code>Rocky-10.3-Workstation-x86_64-20261112.0.iso</code>, mismo kernel exacto que el Minimal ya pineado — mismo compose de Rocky 10.3).</li>
+<li>Set de paquetes GNOME a quitar calculado y verificado en vivo con <code>dnf repoquery --whatrequires</code> (26 paquetes reales, no los "33" estimados en el diseño — la verificación en vivo corrigió la estimación).</li>
+<li>Intercambio GNOME→Cutefish+SDDM+Chrome en el rootfs en vivo, con script <code>livesys-cutefish</code> propio para el autologin y el lanzador de instalación — confirmado con evidencia binaria real (símbolos <code>cutefish::base::DesktopEntry::parse/shouldShow</code>) que el <em>launcher</em> de Cutefish sí respeta <code>NoDisplay</code> como cualquier lanzador XDG estándar.</li>
+<li>Re-empaquetado del squashfs y remaster con <code>xorriso</code> — un revisor verificó de forma independiente (escribiendo su propio decodificador de la tabla de arranque El Torito) que las diferencias binarias encontradas eran auto-referencias legítimas de GRUB2, no corrupción.</li>
+<li>Orquestador de build de punta a punta. Encontró y corrigió dos bugs reales solo visibles al correr el pipeline completo: un <code>live-root</code> obsoleto corrompía el manifiesto de paquetes en una segunda corrida, y el script de Google Chrome nunca importaba su propia llave GPG (sin impacto de seguridad real, ya que Chrome se verifica con nuestro repo firmado, pero corregido).</li>
+<li>Primera prueba real de arranque: encontró que el ISO <strong>no arrancaba en absoluto</strong> con SELinux en modo "enforcing" (el modo de fábrica) — causa raíz: el rootfs se construyó con <em>podman</em> sin privilegios, que no puede etiquetar archivos SELinux reales. Se probó el mecanismo estándar (<code>/.autorelabel</code>) y se demostró, con evidencia real, que <strong>no funciona</strong> en una imagen live (squashfs de solo lectura + overlay volátil, el relabel nunca puede persistir). Solución real verificada: SELinux en modo "permissive" solo en el medio en vivo, más un mecanismo propio de Anaconda (<code>/etc/anaconda/conf.d/</code>) para forzar "enforcing" de vuelta en el sistema ya instalado — verificado directamente contra el código fuente real de Anaconda.</li>
+</ol>
+<p><strong>Hallazgo durante la Tarea 8 (instalación completa + segundo arranque), ya aclarado:</strong></p>
+<ul>
+<li>El instalador gráfico de Anaconda (<code>liveinst</code>) no se puede automatizar con kickstart (Anaconda lo rechaza explícitamente en medios Live) ni con clics de mouse simulados en QEMU — el cursor aparecía congelado y la ventana de Anaconda nunca recibía foco de teclado, incluso probando un <em>tablet</em> USB (el arreglo típico para este problema). Esto obligó a usar, solo para la prueba automatizada, un rodeo por teclado hasta una terminal con el instalador en modo texto.</li>
+<li>Esa ruta de prueba, al instalar de verdad, reveló dos problemas: el sistema instalado arrancaba a consola de texto en vez de gráfico (causa: Anaconda fuerza eso específicamente en modo <code>--text</code> sin kickstart — una ruta que un usuario real con mouse funcional nunca tocaría), y SELinux seguía en "permissive" tras instalar (el mecanismo de Anaconda no se disparó por esa misma ruta de texto; se encontró y verificó el fix real, pero reveló un problema más grave aún: forzar "enforcing" sin las etiquetas reales de archivo cuelga el sistema para siempre al arrancar — revertido a propósito, documentado como pendiente de una futura revisión del proceso de build).</li>
+<li><strong>Aclarado por el usuario, probando en hardware físico real</strong>: el mouse y todas las funciones del escritorio en vivo <strong>sí funcionan normalmente</strong> en una máquina física. Es decir, el "bug del compositor" era en realidad una limitación específica de este host de pruebas QEMU/KVM (no se descubrió exactamente cuál), <strong>no un defecto real de Cutefish</strong>. Esto significa que los dos problemas de la ruta de texto (consola de texto, SELinux permissive) son artefactos del método de prueba automatizada, no necesariamente lo que un usuario real experimentaría al instalar con mouse normal — pendiente de confirmar instalando de verdad en esa máquina física.</li>
+</ul>
 <h2>Próximos pasos</h2>
 <ol>
 <li>~~Spike de compilación~~ — hecho, viable.</li>
 <li>~~Escribir el documento de diseño~~ — hecho.</li>
 <li>~~Plan 1 — Empaquetado RPM~~ — hecho, fusionado a <code>main</code>.</li>
 <li>~~Plan 2 — Tema/sesión/impresión/Firefox/Artcraft Launcher~~ — hecho, fusionado a <code>main</code>.</li>
-<li>~~Plan 3 — Remaster de la ISO + kickstart~~ — hecho, fusionado a <code>main</code>, ISO publicada como Release <code>v1.0.0</code>.</li>
-<li>~~Corrección: instalador en modo gráfico~~ — hecho, verificado, pendiente de republicar la ISO corregida.</li>
-<li>~~Diagnóstico del fallo de GPU Intel en hardware físico (caída a texto por símbolos <code>drm_dp_tunnel_*</code>)~~ — causa raíz confirmada por extracción directa de <code>install.img</code>; es un defecto del runtime de instalación de Rocky Linux (Lorax/Anaconda), fuera del alcance de este proyecto. Documentado arriba.</li>
-<li>Pendiente: confirmar si el sistema ya instalado arranca gráfico (SDDM/Cutefish) en esa misma máquina física — determina si el impacto es solo del instalador en vivo o más amplio.</li>
-<li>Pendiente: el usuario reportará este hallazgo al equipo de Rocky Linux (y buscará alojamiento alterno para la ISO completa, ya que se borró el Release <code>v1.0.0</code> de GitHub por el límite de tamaño).</li>
-<li>Pendiente: evaluar si <code>terminal</code> (necesita Zig 0.17.1 pinneado + libghostty-vt) se incorpora en una futura revisión — quedó fuera del alcance de los 3 planes ejecutados.</li>
-<li>Sin otras tareas abiertas conocidas del proyecto que dependan de nosotros. Mantener este archivo actualizado si se reabre trabajo nuevo.</li>
+<li>~~Plan 3 — Remaster de la ISO + kickstart~~ — hecho, fusionado a <code>main</code>, ISO publicada como Release <code>v1.0.0</code> (luego borrado).</li>
+<li>~~Corrección: instalador en modo gráfico (Plan 3)~~ — hecho, verificado.</li>
+<li>~~Diagnóstico del fallo de GPU Intel en hardware físico (Plan 3)~~ — causa raíz confirmada, defecto de Rocky/Lorax fuera de nuestro alcance. Documentado arriba.</li>
+<li><strong>En curso — Plan 4, ISO Live basada en Workstation</strong>: Tareas 1-7 de 10 completas y revisadas. Pendiente: cerrar la Tarea 8 (aclarar en el reporte que el bug de mouse era del host de pruebas, no de Cutefish; confirmar si los hallazgos de modo texto/SELinux aplican a una instalación real con mouse funcional en la máquina física del usuario), luego Tarea 9 (prueba UEFI) y Tarea 10 (retirar el pipeline del Plan 3 del árbol de trabajo).</li>
+<li>Pendiente: el usuario probará la instalación completa (no solo el modo live) en su máquina física real, usando el mouse normal, para confirmar si los hallazgos de la Tarea 8 (consola de texto, SELinux permissive) realmente aplican fuera de QEMU.</li>
+<li>Pendiente: el usuario reportará el hallazgo de GPU Intel del Plan 3 al equipo de Rocky Linux (y buscará alojamiento alterno para la ISO completa).</li>
+<li>Pendiente: evaluar si <code>terminal</code> (necesita Zig 0.17.1 pinneado + libghostty-vt) se incorpora en una futura revisión.</li>
+<li>Mantener este archivo actualizado conforme avance el Plan 4.</li>
 </ol>
 </body>
 </html>
