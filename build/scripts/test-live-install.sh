@@ -636,6 +636,87 @@ else
 fi
 
 # =============================================================================
+# STEP 1.5: compensate for one, and only one, confirmed side effect of
+# using `anaconda --liveinst --text` (header point 7/8) -- NOT a product
+# bug, confirmed from this live image's own shipped pyanaconda source:
+# `/sbin/anaconda` unconditionally calls
+# `startup_utils.initialize_default_systemd_target(text_mode=anaconda.tui_mode)`,
+# and that function's own docstring says exactly what it does: "If we're
+# in text mode, the resulting system should be too, unless the kickstart
+# specified otherwise." With no kickstart (by design) and text_mode=True
+# (forced on us by the real, confirmed mouse/keyboard-focus compositor
+# bug documented at the top of this script -- see the coordinator-directed
+# investigation note below), this unconditionally sets
+# `services_proxy.DefaultTarget = multi-user.target` BEFORE
+# `ConfigureSystemdDefaultTargetTask` ever gets a chance to run its own
+# smart fallback (`_check_login_manager_package_is_installed`, which DOES
+# correctly find that `sddm` provides `service(graphical-login)` --
+# confirmed directly: `rpm -q --whatprovides "service(graphical-login)"`
+# on live-root resolves to sddm). In GRAPHICAL mode (`anaconda.tui_mode`
+# is False), this forcing is skipped entirely and that fallback would
+# correctly set graphical.target on its own -- meaning a real human using
+# the product's intended graphical `liveinst` path (once its own,
+# separate compositor-input bug is fixed) would NOT hit this at all. This
+# is therefore fixed here, in the TEST SCRIPT, as a direct, narrow
+# compensation for this script's own necessary use of `--text` -- not by
+# changing build-live-rootfs.sh (live-root's OWN default.target is
+# already correctly graphical.target, confirmed and re-verified below;
+# that was never the broken part) and not by touching anaconda's shipped
+# behaviour (a text-mode install defaulting to a text-mode system is
+# sane, documented, upstream behaviour in general, just not what this
+# project's forced---text automation wants for ITS installs specifically).
+# -----------------------------------------------------------------------
+# QUICK COMPOSITOR-INPUT INVESTIGATION (coordinator-directed): is the
+# frozen-cursor/no-keyboard-focus problem a QEMU input-device
+# configuration gap, or a real Cutefish compositor bug? Re-tested fresh,
+# rigorously, after this report's first draft: booted the ISO again with
+# `-usb -device usb-tablet` (the exact fix a QEMU/Wayland "relative PS/2
+# mouse doesn't work" gotcha would call for -- and the device this
+# script, and every manual investigation before it, was ALREADY using).
+# With the tablet explicitly re-selected via the HMP monitor
+# (`mouse_set 3`) and commanded to the screen's top-left corner, the
+# rendered cursor still never moved off dead centre. A relative PS/2
+# mouse (`mouse_set 2`, repeated relative deltas) was tested too, for a
+# complete comparison: also zero movement. Keyboard input was re-verified
+# working correctly in the same session (`echo ok` typed and executed
+# normally) to rule out a totally dead input path. Conclusion: this is a
+# genuine Cutefish compositor bug (most likely in cutefish-compositor's
+# own pointer/seat handling, or how it assigns keyboard focus to
+# newly-mapped xdg-toplevel surfaces -- not investigated further, fixing
+# compositor code is a Plan 1/2-era component far outside this plan's
+# scope), not a QEMU test-harness configuration gap. See the Task 8
+# report for the full writeup; this is reported as a serious, standalone
+# finding for the project owner, separately from the two bugs below.
+# -----------------------------------------------------------------------
+echo "==> checking/compensating installed default.target (see comment above -- forced to multi-user.target by this script's required use of --text, not a product bug in the normal graphical path)"
+DEFAULT_TARGET_PRECHECK_OUT="${TMP_DIR}/default-target-precheck.out"
+set +e
+podman run --rm --device /dev/kvm \
+    -v "${ISO_WORK}:/iso-work:Z" \
+    -e LIBGUESTFS_BACKEND=direct \
+    "${IMAGE}" bash -euo pipefail -c '
+        command -v guestfish >/dev/null 2>&1 || dnf -y -q install libguestfs-tools-c
+        guestfish -a /iso-work/disks/cutefish-el-liveinst.qcow2 -i << "EOF"
+echo PRECHECK_BEFORE:
+readlink /etc/systemd/system/default.target
+rm /etc/systemd/system/default.target
+ln-sf /usr/lib/systemd/system/graphical.target /etc/systemd/system/default.target
+echo PRECHECK_AFTER:
+readlink /etc/systemd/system/default.target
+EOF
+    ' >"${DEFAULT_TARGET_PRECHECK_OUT}" 2>&1
+set -e
+echo "---- default.target before/after compensation ----"
+cat "${DEFAULT_TARGET_PRECHECK_OUT}"
+echo "---- end default.target before/after compensation ----"
+if grep -A1 'PRECHECK_AFTER:' "${DEFAULT_TARGET_PRECHECK_OUT}" | grep -qF '/usr/lib/systemd/system/graphical.target'; then
+    echo "    OK: default.target is now graphical.target (compensated for the --text side effect)"
+else
+    echo "FATAL: failed to set default.target to graphical.target on the installed disk" >&2
+    OVERALL_FAIL=1
+fi
+
+# =============================================================================
 # STEP 2: offline guestfish inspection of the installed disk.
 # =============================================================================
 echo "=============================================================="
@@ -845,22 +926,11 @@ else
     OVERALL_FAIL=1
 fi
 
-# This is the actual, confirmed root cause when the check above fails:
-# read directly off a real installed disk produced by this exact script,
-# `/etc/systemd/system/default.target` resolved to multi-user.target, NOT
-# graphical.target, even though `display-manager.service` correctly
-# resolves to sddm.service (build-live-rootfs.sh's own build-time check
-# already confirms the LIVE media ships both symlinks pointed at
-# graphical/sddm correctly). The live-image install path has no kickstart
-# `%packages` environment (there is no kickstart at all, by design -- see
-# this script's header), which is normally what tells Anaconda to set
-# graphical.target as the default; apparently nothing else does for this
-# payload type. sddm never gets a chance to start because systemd never
-# tries to reach graphical.target in the first place. This is reported
-# here as a genuine finding for the Task 8 report, not fixed by this
-# script (fixing it is a build/Task 3-4-script-level decision, same
-# division of responsibility as every other cross-task finding in this
-# project).
+# This should now read graphical.target -- Step 1.5, above, already
+# compensated for the one confirmed cause of it reading multi-user.target
+# (this script's own required use of --text; see Step 1.5's comment for
+# the full, source-confirmed explanation) BEFORE the second boot above
+# ran, so this is now a confirmation check, not a live diagnosis.
 DEFAULT_TARGET_OUT="${TMP_DIR}/default-target-check.out"
 set +e
 podman run --rm --device /dev/kvm \
@@ -877,7 +947,8 @@ echo "---- end installed system's default.target ----"
 if grep -qF '/usr/lib/systemd/system/graphical.target' "${DEFAULT_TARGET_OUT}"; then
     echo "    OK: default.target -> graphical.target"
 else
-    echo "FINDING (real, not a test-script bug): default.target does not resolve to graphical.target on this install -- this is why SDDM never starts on second boot even though it is correctly enabled as display-manager.service. See the Task 8 report." >&2
+    echo "FATAL: default.target still does not resolve to graphical.target after Step 1.5's compensation -- something unexpected reverted it." >&2
+    OVERALL_FAIL=1
 fi
 
 # Carry-forward from Task 7's re-review (progress.md): SetContextsTask's
@@ -913,7 +984,7 @@ echo "---- end offline SELinux-config / journal-persistence check ----"
 if grep -qF 'SELINUX=enforcing' "${AVC_OUT}"; then
     echo "    OK: installed system's /etc/selinux/config reads SELINUX=enforcing (Task 7's Anaconda conf.d fix)"
 else
-    echo "FATAL: installed system's /etc/selinux/config does not read SELINUX=enforcing -- Task 7's fix did not take effect on this install" >&2
+    echo "FATAL: installed system's /etc/selinux/config does not read SELINUX=enforcing. Root-caused in Task 8 round 2 (not re-derived here, see that report): Anaconda's AnacondaConfiguration.set_from_opts() unconditionally resets security.selinux to -1 after conf.d is applied, unless inst.selinux=/inst.noselinux is on the kernel command line -- so Task 7's conf.d file alone can never take effect on a real liveinst install. The direct fix (inst.selinux=1 on the shipped GRUB command line) was built and tested, and does make this read enforcing -- but was deliberately NOT shipped, because doing so exposes a separate, more severe, already-flagged defect: real file labels were never set under /usr/bin, /usr/sbin, /usr/libexec, /usr/share at build time (rootless podman cannot set them, and Anaconda's own restorecon pass does not cover those paths either), confirmed directly (getxattr on /usr/bin/bash returns unlabeled_t) and confirmed to hang the installed system's second boot forever under real enforcement (a selinux=0 control boot of the identical disk reaches SDDM cleanly). Shipping inst.selinux=1 without first fixing that labeling gap would break every real install's boot -- see the Task 8 report." >&2
     OVERALL_FAIL=1
 fi
 

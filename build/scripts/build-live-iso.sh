@@ -317,6 +317,61 @@ podman run --rm \
         sed -i "s/CDLABEL=${OLD_LABEL}/CDLABEL=${NEW_LABEL}/g" "${PATCHED_GRUB}"
         sed -i "s/${OLD_TITLE_SUBSTR}/${NEW_TITLE_SUBSTR}/g" "${PATCHED_GRUB}"
 
+        # Task 8 investigation (coordinator-directed, round 1), deliberately
+        # NOT applied as a fix here -- see the Task 8 report for the full
+        # writeup. Root cause of why Task 7'"'"'s
+        # 90-cutefish-el-selinux-enforcing.conf conf.d file does not take
+        # effect on a real liveinst install, confirmed by reading this live
+        # image'"'"'s own shipped pyanaconda source
+        # (core/configuration/anaconda.py, AnacondaConfiguration
+        # .set_from_opts): every anaconda invocation unconditionally runs
+        # `self.security._set_option("selinux", opts.selinux)` AFTER conf.d
+        # has already been applied, and opts.selinux defaults to
+        # SELINUX_DEFAULT (-1, "not set") unless inst.selinux=/inst.noselinux
+        # was passed on the kernel command line -- so the conf.d value gets
+        # silently overwritten back to -1 before
+        # pyanaconda.startup_utils.initialize_security() ever reads it, on
+        # every real liveinst install (graphical or text, with or without a
+        # kickstart). Confirmed directly against a real installed disk'"'"'s
+        # own /run/anaconda/anaconda.conf runtime dump before any fix
+        # ("[Security] selinux = -1" at runtime, despite the conf.d file on
+        # disk correctly reading "selinux = 1").
+        #
+        # The fix this finding implies -- `sed`-appending inst.selinux=1 to
+        # every menu entry'"'"'s kernel command line, which is NOT kickstart
+        # automation and does not skip or pre-answer any interactive step,
+        # just a plain Anaconda boot parameter in the same category as
+        # inst.text/rd.live.check already on this line -- was implemented,
+        # built, and tested end to end. It DOES make /etc/selinux/config
+        # correctly read "enforcing" on the installed system. But doing so
+        # uncovers a SEPARATE, more severe, pre-existing defect that Task 7'"'"'s
+        # re-review had already flagged as a real risk and this task'"'"'s own
+        # verification now confirms directly: Anaconda'"'"'s SetContextsTask
+        # restorecon pass does not cover /usr/bin, /usr/sbin, /usr/libexec,
+        # or /usr/share, and this live-root'"'"'s rootless-podman build never
+        # set real file labels there either (the same structural limitation
+        # Task 7 already identified and correctly declined to fix). Confirmed
+        # directly, offline, on a real installed disk: `getxattr /usr/bin/bash
+        # security.selinux` returns "system_u:object_r:unlabeled_t:s0". With
+        # SELinux actually enforcing (inst.selinux=1 applied), the installed
+        # system'"'"'s second boot hangs forever on the Plymouth splash
+        # (byte-identical screendump for 3+ real minutes); with selinux=0 on
+        # the exact same disk, it boots cleanly all the way to SDDM'"'"'s
+        # graphical greeter. Shipping inst.selinux=1 as-is would therefore
+        # trade "insecure but working" for "secure but completely unable to
+        # boot to a desktop" for every real end user -- a regression, not a
+        # fix. Real file labels can only be set from the same (initial) user
+        # namespace the kernel'"'"'s SELinux subsystem resolves against, which
+        # rootless podman structurally cannot satisfy (same finding Task 7
+        # made and correctly declined to act on) -- fixing this for real
+        # needs a build-architecture change (at minimum, running the
+        # file-labeling step, e.g. `setfiles -r` against live-root, with
+        # genuine root outside any user-namespaced container), which is
+        # out of scope for Task 8. inst.selinux=1 is therefore intentionally
+        # left OUT of the shipped grub.cfg until that gap is closed; adding
+        # it back is a one-line change (see git history for this comment'"'"'s
+        # surrounding diff) once real file labels can be set at build time.
+
         CDLABEL_NEW_COUNT="$(grep -oF "CDLABEL=${NEW_LABEL}" "${PATCHED_GRUB}" | wc -l)"
         if [[ "${CDLABEL_NEW_COUNT}" -ne 3 ]]; then
             echo "FATAL: ${PATCHED_GRUB} has ${CDLABEL_NEW_COUNT} occurrence(s) of CDLABEL=${NEW_LABEL} after patching, expected exactly 3 (one per menu entry)" >&2

@@ -209,6 +209,34 @@ podman run --rm \
         fi
         echo "    OK: display-manager.service -> ${DM_TARGET}"
 
+        # Task 8 fix (coordinator-directed, round 1): enabling sddm.service
+        # alone does NOT make the system boot graphically -- that only
+        # wires up the display-manager, which is one dependency OF
+        # graphical.target, not the default target itself. Confirmed
+        # missing the hard way: a real end-to-end `liveinst` install off
+        # this exact ISO, verified via offline guestfish inspection of the
+        # resulting disk, showed `display-manager.service` correctly
+        # resolving to sddm.service (this very check, above, passes) while
+        # `default.target` still resolved to multi-user.target -- so
+        # systemd never even tried to reach graphical.target at boot, and
+        # SDDM never started. Plan 3 old kickstart %post always paired
+        # `systemctl enable sddm.service` with `systemctl set-default
+        # graphical.target`; this live-root build script had the first
+        # half only. `systemctl --root=... set-default` only needs the
+        # target unit file to exist under that root (no running systemd
+        # instance required), the same as `enable` above, so this is safe
+        # to run at live-root build time exactly like the enable call.
+        systemctl --root="${LIVE_ROOT}" set-default graphical.target
+
+        DEFAULT_TARGET_LINK="${LIVE_ROOT}/etc/systemd/system/default.target"
+        DEFAULT_TARGET_VALUE="$(readlink "${DEFAULT_TARGET_LINK}")"
+        EXPECTED_DEFAULT_TARGET="/usr/lib/systemd/system/graphical.target"
+        if [[ "${DEFAULT_TARGET_VALUE}" != "${EXPECTED_DEFAULT_TARGET}" ]]; then
+            echo "FATAL: ${DEFAULT_TARGET_LINK} does not point at graphical.target (got: ${DEFAULT_TARGET_VALUE})" >&2
+            exit 1
+        fi
+        echo "    OK: default.target -> ${DEFAULT_TARGET_VALUE}"
+
         GDM_CHECK="$(rpm --root="${LIVE_ROOT}" -q gdm 2>&1 || true)"
         if [[ "${GDM_CHECK}" != *"is not installed"* ]]; then
             echo "FATAL: gdm is still reported installed in live-root: ${GDM_CHECK}" >&2
