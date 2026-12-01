@@ -110,45 +110,49 @@
 #      FAIL_PATTERN / gdm-gnome-shell checks below, both of which are
 #      reliable on this exact serial log.
 #
-#   5. CRITICAL FINDING, confirmed reproducible: booting the real,
-#      UNMODIFIED final ISO's actual content (SELinux left at its
-#      shipped default, SELINUX=enforcing in live-root's
-#      /etc/selinux/config -- nothing in this script changes that) on
-#      this host currently FAILS very early, every time: systemd (PID 1)
-#      logs "Unable to fix SELinux security context of /dev/<every
-#      device>: Permission denied" for literally every /dev node, then
-#      "systemd[1]: Failed to allocate manager object: Permission
-#      denied" and "systemd[1]: Freezing execution.", at which point the
-#      kernel just sits there -- the Plymouth splash frame captured at
-#      that point stays BYTE-IDENTICAL for 20+ minutes in real testing,
-#      because nothing is rendering any more. This is why Part A's
-#      screendump currently fails the colour heuristic: the ISO never
-#      gets past this point to render anything else.
+#   5. CRITICAL FINDING, confirmed reproducible AT THE TIME, FIXED SINCE
+#      (commit fd807ed -- kept here as the historical record of the
+#      investigation, not as a description of current behaviour):
+#      booting the real, UNMODIFIED final ISO's actual content back when
+#      SELinux was still left at its shipped default (SELINUX=enforcing in
+#      live-root's /etc/selinux/config) on this host FAILED very early,
+#      every time: systemd (PID 1) logged "Unable to fix SELinux security
+#      context of /dev/<every device>: Permission denied" for literally
+#      every /dev node, then "systemd[1]: Failed to allocate manager
+#      object: Permission denied" and "systemd[1]: Freezing execution.",
+#      at which point the kernel just sat there -- the Plymouth splash
+#      frame captured at that point stayed BYTE-IDENTICAL for 20+ minutes
+#      in real testing, because nothing was rendering any more. That is
+#      why Part A's screendump failed the colour heuristic back then: the
+#      ISO never got past this point to render anything else.
 #      This was isolated, not just observed: (a) the exact same
 #      live-iso-tree squashfs.img, booted with `selinux=0` added to the
-#      kernel line and nothing else changed, boots cleanly all the way
+#      kernel line and nothing else changed, booted cleanly all the way
 #      to a fully rendered, correctly autologin'd Cutefish desktop
 #      (screendump: 86062 distinct colours, 0% near-black -- see the
 #      Task 7 report for the saved evidence) -- so the Cutefish desktop
 #      stack itself, SDDM autologin, and cutefish-wayland.desktop all
-#      work correctly once past this one blocker; (b) the stock,
+#      worked correctly once past this one blocker; (b) the stock,
 #      unmodified upstream Rocky Workstation Live ISO, booted on this
 #      exact host with the exact same QEMU flags and SELinux left
-#      enforcing, reaches "Started gdm.service" cleanly with NONE of
+#      enforcing, reached "Started gdm.service" cleanly with NONE of
 #      these SELinux errors -- ruling out a host/KVM/`-cpu host`
-#      incompatibility as the cause. The defect is therefore specific to
-#      this project's live-root build, most likely because
+#      incompatibility as the cause. The defect was specific to this
+#      project's live-root build, because
 #      build/scripts/build-live-rootfs.sh populates live-root via
 #      rootless podman (which cannot set real `security.selinux` file
 #      contexts without CAP_MAC_ADMIN) and nothing in this project's
 #      build pipeline creates the `/.autorelabel` marker a properly
 #      SELinux-aware chroot install would use to force a relabel on
-#      first real boot -- live-root has no `/.autorelabel` at all. Fixing
-#      this belongs to Task 3/4's script, not this test script (same
-#      division of responsibility as Task 6's report, which investigated
-#      but did not fix Task 3's Chrome GPG key gap). This script
-#      therefore currently reports PART A as FAILED, honestly, and this
-#      finding is reported prominently rather than being patched over.
+#      first real boot -- live-root had no `/.autorelabel` at all, and
+#      (confirmed directly, see build-live-rootfs.sh) that marker would
+#      not have helped on a live image anyway. FIX SHIPPED (commit
+#      fd807ed): build-live-rootfs.sh now sets SELINUX=permissive in
+#      live-root's own /etc/selinux/config -- this script's Part A now
+#      boots this exact ISO all the way to the real, rendered Cutefish
+#      desktop, not a frozen Plymouth splash; see the SUMMARY/FATAL
+#      strings below, which report a real failure if that ever regresses,
+#      not this historical one.
 #
 #   6. The screendump colour heuristic itself
 #      (SCREEN_MIN_COLOURS=1000, near_black_pct <= 90) is exactly
@@ -167,7 +171,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/iso-work}"
+# final-review fix, Minor finding 14: this must match OUT_ISO_BASENAME in
+# build-live-iso.sh -- if you change one, change all of them (also
+# duplicated in test-live-boot-uefi.sh and test-live-install.sh). Not
+# derived on purpose: this is a standalone test script by design.
 OUT_ISO="${ISO_WORK}/out/Cutefish-EL-10.3-Live-x86_64.iso"
+# final-review fix, Minor finding 14: this must match
+# download-and-verify-iso.sh's ISO_BASENAME -- if you change one, change
+# all of them (also duplicated in build-live-iso.sh,
+# compute-gnome-removal-set.sh, and test-live-boot-uefi.sh).
 BASE_ISO_BASENAME="Rocky-10.3-Workstation-x86_64-20261112.0.iso"
 BASE_ISO="${ISO_WORK}/${BASE_ISO_BASENAME}"
 WORK_TREE_DIR="${ISO_WORK}/live-iso-tree"
@@ -178,9 +190,12 @@ IMAGE="cutefish-el-rpmbuild:latest"
 QEMU_RAM_MB=3072
 QEMU_SMP=2
 BOOT_WAIT_SEC=240      # generous fixed wait after GRUB entry selection; see
-                       # header point 2/5 -- a real, non-SELinux-blocked
-                       # boot reaches a rendered desktop well within this
-                       # on this host, and a blocked boot just stays
+                       # header point 2/5 -- a real boot (SELinux
+                       # enforcement no longer blocks it, see the FIXED
+                       # history in point 5) reaches a rendered desktop
+                       # well within this on this host; if a future
+                       # regression ever re-froze boot the way point 5
+                       # historically described, it would just stay
                        # frozen regardless of how long this is.
 GRUB_MENU_SETTLE_SEC=4 # wait this long after QEMU start before sending the
                        # up/enter keypresses, so GRUB's menu has rendered
@@ -342,7 +357,7 @@ else
         PARTA_OK=1
         echo "==> OK (Part A): the real final ISO rendered a real graphical screen after GRUB entry 0 + ${BOOT_WAIT_SEC}s (${partA_stats})."
     else
-        echo "FATAL (Part A): the real final ISO's screendump does not look like a rendered desktop after GRUB entry 0 + ${BOOT_WAIT_SEC}s (${partA_stats}; need >= ${SCREEN_MIN_COLOURS} colours and <= 90% near-black). See header point 5 for the confirmed root cause (SELinux enforcement failure early in boot)." >&2
+        echo "FATAL (Part A): the real final ISO's screendump does not look like a rendered desktop after GRUB entry 0 + ${BOOT_WAIT_SEC}s (${partA_stats}; need >= ${SCREEN_MIN_COLOURS} colours and <= 90% near-black). This WAS caused by an early SELinux enforcement failure (see header point 5) -- fixed in commit fd807ed (live-root now ships SELINUX=permissive), so a failure here now is a REAL regression, not the historical SELinux freeze; investigate fresh rather than assuming point 5's old root cause." >&2
         OVERALL_FAIL=1
     fi
 fi
@@ -378,6 +393,10 @@ podman run --rm \
         [[ "$(grep -c "console=ttyS0" "${GRUB}")" -eq 1 ]] || { echo "FATAL: expected exactly 1 kernel line with console=ttyS0 appended" >&2; exit 1; }
 
         rm -f /iso-work/.test-live-boot-tmp/live-boot-variant.iso
+        # final-review fix, Minor finding 14: the -volid literal below must
+        # match NEW_LABEL in build-live-iso.sh -- if you change one, change
+        # all of them (also duplicated in test-live-boot-uefi.sh). Not
+        # derived on purpose: this is a standalone test script by design.
         xorriso -indev "/iso-work/${BASE_ISO_BASENAME}" \
                 -outdev /iso-work/.test-live-boot-tmp/live-boot-variant.iso \
                 -boot_image any replay \
@@ -498,7 +517,7 @@ echo "  Part B informational                 : sddm-line-seen=${seen_sddm} graph
 if [[ "${OVERALL_FAIL}" -eq 0 ]]; then
     echo "  ALL CHECKS PASSED: the real final Live ISO reaches a rendered Cutefish desktop, and the serial-console variant confirms no failure markers and no GNOME/gdm activation."
 else
-    echo "  ONE OR MORE CHECKS FAILED -- see FATAL lines above. See this script's header for the confirmed root cause if Part A failed (SELinux enforcement failure early in the live boot, not a test-script defect)."
+    echo "  ONE OR MORE CHECKS FAILED -- see FATAL lines above. If Part A failed, this is NOT expected to be the historical SELinux enforcement freeze described in this script's header point 5 -- that was fixed in commit fd807ed (live-root ships SELINUX=permissive) -- so treat a Part A failure now as a real, fresh regression worth investigating on its own terms."
 fi
 
 exit "${OVERALL_FAIL}"

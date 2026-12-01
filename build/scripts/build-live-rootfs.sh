@@ -128,8 +128,16 @@ podman run --rm \
         # Pre-import the Google Linux signing key (the key the google-chrome-stable
         # postinstall would otherwise try to import). Its scriptlet attempts
         # this import mid-dnf-transaction, which fails on the rpmdb lock and
-        # leaves the key missing. Importing here, before the transaction,
-        # makes the scriptlet see NEED_KEYS=0 and skip its nested import.
+        # leaves the key missing (the key is already imported here, so
+        # nothing is actually lost). NOTE (final-review fix, Minor finding
+        # 9): pre-importing the key does NOT make the scriptlet own
+        # NEED_KEYS detection see "already imported" and skip its nested
+        # import -- that detection is itself broken and the nested import
+        # always runs regardless, harmlessly failing on the rpmdb lock (see
+        # the "note:" comment a few lines below this install, which already
+        # documents this correctly). Importing here only guarantees the key
+        # genuinely ends up present in live-root own rpmdb -- it does not
+        # suppress the scriptlet own redundant attempt.
         # The key is the one embedded in the SHA-256-pinned Chrome RPM
         # (build/gpg/google-linux-signing-key.asc, fingerprint
         # EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796).
@@ -138,8 +146,21 @@ podman run --rm \
         echo "==> Importing the Google Linux signing key into live-root own rpmdb"
         rpm --root="${LIVE_ROOT}" --import /work/gpg/google-linux-signing-key.asc
 
-        echo "==> Enabling crb (needed by the Cutefish-EL set, same as test-cleanroom-install.sh)"
-        dnf --installroot="${LIVE_ROOT}" config-manager --set-enabled crb
+        # final-review fix, Minor finding 17: this used to unconditionally
+        # enable crb here, leaving it enabled on the shipped live/installed
+        # image (stock Rocky ships crb disabled). Checked for real against
+        # this exact build own dnf transaction history
+        # (live-root/var/lib/dnf/history.sqlite, trans_item joined with
+        # repo): the GNOME-removal transaction and the Cutefish-EL install
+        # transaction below pull packages only from the "@System",
+        # "appstream", and "cutefish-el" repoids -- zero items resolve from
+        # "crb". Every package this transaction needs that would otherwise
+        # have come from crb is already vendored into build/repo-staging/
+        # (the "cutefish-el" repoid above) by vendor-appstream-crb-runtime.sh,
+        # so live-root itself never needs its own crb enabled at install
+        # time. crb is therefore intentionally left at Rocky own stock
+        # default (disabled) on live-root -- not enabled here at all.
+        echo "==> Leaving crb at its stock-default disabled state (verified unneeded for this transaction -- see comment above)"
 
         echo "==> Dropping in the CutefishEL repo pointing at the signed, vendored repo-staging"
         cp /work/cutefish-el.repo "${LIVE_ROOT}/etc/yum.repos.d/cutefish-el.repo"
@@ -209,23 +230,32 @@ podman run --rm \
         fi
         echo "    OK: display-manager.service -> ${DM_TARGET}"
 
-        # Task 8 fix (coordinator-directed, round 1): enabling sddm.service
-        # alone does NOT make the system boot graphically -- that only
-        # wires up the display-manager, which is one dependency OF
-        # graphical.target, not the default target itself. Confirmed
-        # missing the hard way: a real end-to-end `liveinst` install off
-        # this exact ISO, verified via offline guestfish inspection of the
-        # resulting disk, showed `display-manager.service` correctly
-        # resolving to sddm.service (this very check, above, passes) while
-        # `default.target` still resolved to multi-user.target -- so
-        # systemd never even tried to reach graphical.target at boot, and
-        # SDDM never started. Plan 3 old kickstart %post always paired
+        # Defensive confirmation, NOT a fix for a bug found in live-root
+        # itself (final-review correction, Minor finding 11): enabling
+        # sddm.service alone does not make a system boot graphically --
+        # that only wires up the display-manager, which is one dependency
+        # OF graphical.target, not the default target itself, so this call
+        # (mirroring Plan 3 old kickstart %post, which always paired
         # `systemctl enable sddm.service` with `systemctl set-default
-        # graphical.target`; this live-root build script had the first
-        # half only. `systemctl --root=... set-default` only needs the
-        # target unit file to exist under that root (no running systemd
-        # instance required), the same as `enable` above, so this is safe
-        # to run at live-root build time exactly like the enable call.
+        # graphical.target`) is kept here as belt-and-braces. But Task 8
+        # round 2 (see commit 59a7bda and that task report) root-caused
+        # the real "installed system boots to multi-user.target" bug to
+        # Anaconda own `startup_utils.initialize_default_systemd_target()`
+        # forcing multi-user.target in `--text` mode with no kickstart --
+        # NOT to a missing `set-default` here. live-root own
+        # default.target already resolved to graphical.target before this
+        # call was ever added (confirmed directly, same investigation), so
+        # this `set-default` is a no-op on every real build: it exists only
+        # to make that already-correct state explicit and to keep failing
+        # loudly (via the check right below) if it is ever NOT the case.
+        # The actual Anaconda-side bug is compensated for only at the
+        # test-script level (test-live-install.sh Step 1.5), since it is
+        # specific to that script own required use of `--text` and does
+        # not affect a real human using the product intended graphical
+        # `liveinst` path. `systemctl --root=... set-default` only needs
+        # the target unit file to exist under that root (no running
+        # systemd instance required), the same as `enable` above, so this
+        # remains safe to run at live-root build time.
         systemctl --root="${LIVE_ROOT}" set-default graphical.target
 
         DEFAULT_TARGET_LINK="${LIVE_ROOT}/etc/systemd/system/default.target"
@@ -340,6 +370,22 @@ FOE
         fi
         bash -n "${SESSIONS_DIR}/livesys-cutefish"
         echo "    OK: livesys-cutefish written and syntactically valid"
+
+        # final-review fix, Important finding 6: nothing previously
+        # asserted that the "Session=cutefish-wayland.desktop" value baked
+        # into the autologin conf.d above actually matches a real
+        # wayland-sessions .desktop file in live-root -- it happens to
+        # today, but nothing would catch it silently breaking (e.g. a
+        # future cutefish-compositor/cutefish-core packaging change
+        # renaming or dropping that file). Same "assert both values that
+        # must match actually match" discipline this project already uses
+        # elsewhere (e.g. the CDLABEL checks in build-live-iso.sh).
+        SESSION_DESKTOP_FILE="${LIVE_ROOT}/usr/share/wayland-sessions/cutefish-wayland.desktop"
+        if [[ ! -f "${SESSION_DESKTOP_FILE}" ]]; then
+            echo "FATAL: ${SESSION_DESKTOP_FILE} does not exist, but livesys-cutefish SDDM autologin conf.d hardcodes Session=cutefish-wayland.desktop -- autologin would silently fail to start a session on boot." >&2
+            exit 1
+        fi
+        echo "    OK: ${SESSION_DESKTOP_FILE} exists, matching the autologin conf.d Session=cutefish-wayland.desktop"
 
         # Added during Task 7 end-to-end boot testing, not in the Task 3
         # isolated review: every dnf/rpm install above runs inside this
@@ -471,26 +517,57 @@ FOE
         #     (the real PID 1 binary on a modern systemd system) and
         #     /etc are both covered, which is what this project needs
         #     fixed for PID 1 itself to come up cleanly under enforcing.
-        # Fix: ship an Anaconda conf.d drop-in (a plain static file in
-        # live-root, same "bake it into the squashfs" pattern as every
-        # other live-session customisation here) setting
+        # Fix attempted: ship an Anaconda conf.d drop-in (a plain static
+        # file in live-root, same "bake it into the squashfs" pattern as
+        # every other live-session customisation here) setting
         # [Security] selinux = 1 (pykickstart.constants.SELINUX_ENFORCING).
-        # This does not touch the live sessions own SELinux posture
+        # This does not touch the live session own SELinux posture
         # (still permissive, as set above -- the live squashfs/tmpfs-
         # overlay session still cannot relabel itself the way a real
-        # install can, see the /.autorelabel discussion above) but makes
-        # every REAL install from this ISO come back out enforcing,
-        # through Anacondas own standard mechanism, with no kickstart and
-        # no Anaconda source changes.
-        echo "==> [Task 7 fix, round 2] Dropping an Anaconda conf.d override to force the INSTALLED system back to SELinux enforcing"
+        # install can, see the /.autorelabel discussion above).
+        #
+        # CORRECTION (final-review fix, Important finding 3 -- this file
+        # is CURRENTLY INERT on installs via this project liveinst
+        # path, not a working fix): Task 8 round 2 (see commit 59a7bda and
+        # that task report) proved this conf.d override has NO EFFECT on
+        # a real `anaconda --liveinst --text` install. AnacondaConfiguration
+        # .set_from_opts() (pyanaconda/core/configuration/anaconda_conf.py,
+        # read directly out of this live-root) unconditionally resets
+        # security.selinux back to -1 (SELINUX_DEFAULT) after every conf.d
+        # file -- this one included -- has already been applied, UNLESS
+        # `inst.selinux=`/`inst.noselinux` is present on the kernel command
+        # line. This project install path never sets that kernel
+        # argument (by design -- see the Task 8 report for why shipping it
+        # today would also expose the separate, still-open file-labeling
+        # gap and hang real installs second boot under genuine
+        # enforcement), so on every install done through this project
+        # actual `liveinst` path, this file is read, parsed, and then
+        # silently overridden -- it changes nothing about the real
+        # installed system SELinux mode (which stays permissive, set
+        # through Anaconda own live-image rsync of live-root
+        # /etc/selinux/config, not through this file).
+        #
+        # It is kept in the tree anyway, deliberately: it is the parked
+        # half of a future fix once the underlying file-labeling gap is
+        # closed by a real (rootful) build step -- at that point, a kernel
+        # cmdline change alone would make this file start taking effect
+        # with no other change needed here. Do not delete it, and do not
+        # read its presence as evidence that installed systems come back
+        # enforcing today -- they do not (see Estado.md Plan 4 section).
+        echo "==> [Task 7 fix, round 2 -- CURRENTLY INERT on this project liveinst path, see comment above] Dropping an Anaconda conf.d override that would force the INSTALLED system back to SELinux enforcing if inst.selinux= were ever set on the kernel cmdline (it is not, today)"
         mkdir -p "${LIVE_ROOT}/etc/anaconda/conf.d"
         cat > "${LIVE_ROOT}/etc/anaconda/conf.d/90-cutefish-el-selinux-enforcing.conf" << EOF
-# Cutefish-EL: force the INSTALLED system back to SELinux enforcing,
-# regardless of what the live image itself ships in /etc/selinux/config.
-# See the comment above the [Task 7 fix, round 2] step in
-# build/scripts/build-live-rootfs.sh for why this is needed and why it is
-# safe (Anaconda already restores file contexts on every install via
-# SetContextsTask before this setting takes effect).
+# Cutefish-EL: WOULD force the INSTALLED system back to SELinux enforcing,
+# regardless of what the live image itself ships in /etc/selinux/config --
+# but see build/scripts/build-live-rootfs.sh comment above this file
+# own generation step: this conf.d override is CURRENTLY INERT on installs
+# done through this project own liveinst path.
+# AnacondaConfiguration.set_from_opts() unconditionally resets
+# security.selinux back to -1 after this file is applied, unless
+# inst.selinux=/inst.noselinux is set on the kernel command line, which
+# this project install path never does (see that comment, and the Task 8
+# report, for the file-labeling gap that is why not). Parked here for when
+# a future rootful build step closes that gap -- not a working fix today.
 [Security]
 selinux = 1
 EOF
@@ -498,7 +575,7 @@ EOF
             echo "FATAL: 90-cutefish-el-selinux-enforcing.conf does not read selinux = 1 after being written" >&2
             exit 1
         fi
-        echo "    OK: ${LIVE_ROOT}/etc/anaconda/conf.d/90-cutefish-el-selinux-enforcing.conf written"
+        echo "    OK: ${LIVE_ROOT}/etc/anaconda/conf.d/90-cutefish-el-selinux-enforcing.conf written (NOTE: this override is currently INERT on installs via this project liveinst path -- see the comment above)"
     '
 
 echo "==> Done. live-root is now Cutefish-EL at ${ISO_WORK}/live-root"

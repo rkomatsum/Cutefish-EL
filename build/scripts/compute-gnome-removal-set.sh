@@ -13,6 +13,23 @@
 # exact ISO build has 31 gnome-* packages + gdm, not 33 + gdm -- see the
 # step 2/3 output below for the live count.)
 #
+# final-review fix, Important finding 5: the original `^gnome-` + `gdm`
+# pattern missed several non-prefixed GNOME apps that stayed visible in
+# the live/installed app grid with no NoDisplay/OnlyShowIn exclusion
+# (a second "Files" via org.gnome.Nautilus, redundant with
+# cutefish-filemanager; Loupe; Snapshot; baobab; Papers), plus
+# user-invisible-but-still-installed support packages
+# (xdg-desktop-portal-gnome, gnome-settings-daemon, gnome-online-accounts,
+# gnome-desktop3/4). The candidate set below now ALSO seeds from an
+# explicit EXTRA_CANDIDATES list (real package names, confirmed via
+# `dnf repoquery`/`rpm -qf` against this exact ISO, not guessed) and runs
+# through the exact same --whatrequires fixpoint verification as the
+# ^gnome-/gdm set -- same rigor, no hand-picked shortcut. One package is
+# explicitly EXEMPTED from this extra set regardless of what the
+# dependency check finds: `ptyxis` (provides the only terminal on this
+# live/installed desktop -- see the EXEMPT_FROM_REMOVAL check below for
+# why).
+#
 # Steps (mirrors Plan 3's install.img inspection pattern: userspace
 # xorriso -osirrox extraction, no loop-mount/sudo, run inside the
 # cutefish-el-rpmbuild:latest container which has internet access for any
@@ -68,6 +85,10 @@ mkdir -p "${MANIFEST_DIR}"
 # (Task 1) -- large/disposable ISO-work artifacts live outside this
 # (Nextcloud-synced) project tree.
 ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/iso-work}"
+# final-review fix, Minor finding 14: this must match
+# download-and-verify-iso.sh's ISO_BASENAME -- if you change one, change
+# all of them (also duplicated in build-live-iso.sh, test-live-boot.sh,
+# and test-live-boot-uefi.sh).
 BASE_ISO_BASENAME="Rocky-10.3-Workstation-x86_64-20261112.0.iso"
 BASE_ISO="${ISO_WORK}/${BASE_ISO_BASENAME}"
 
@@ -122,12 +143,72 @@ podman run --rm \
         TOTAL_INSTALLED="$(wc -l < /iso-work/.gnome-removal.installed-names.txt)"
         echo "    ${TOTAL_INSTALLED} distinct installed package names"
 
+        # final-review fix, Minor finding 15: footgun guard for running
+        # this script standalone (not via the orchestrator) against a
+        # STALE live-root that a previous full pipeline run already
+        # stripped GNOME from (the exact Task 6 stale-live-root
+        # corruption bug, see build-live-iso-all.sh'"'"'s own "Remove any
+        # stale live-root" step 0 comment). If gdm is not installed here,
+        # this is not a fresh/pristine live-root and computing a removal
+        # set against it would silently produce a corrupt, truncated
+        # manifest (every GNOME package already gone would look like it
+        # was never a candidate at all). Fail loudly instead of
+        # proceeding on a bad baseline.
+        if ! grep -Fxq "gdm" /iso-work/.gnome-removal.installed-names.txt; then
+            echo "FATAL: gdm is NOT installed in ${LIVE_ROOT} -- this does not look like a pristine, unmodified live-root (a previous full pipeline run likely already stripped GNOME from it). Computing a removal set against this tree would silently produce a corrupt/truncated manifest. Remove ${LIVE_ROOT} and re-run (the orchestrator, build-live-iso-all.sh, already does this automatically on every run)." >&2
+            exit 1
+        fi
+        echo "    OK: gdm is installed -- this looks like a pristine, unmodified live-root"
+
         : > /iso-work/.gnome-removal.candidates.txt
         grep -E "^gnome-" /iso-work/.gnome-removal.installed-names.txt >> /iso-work/.gnome-removal.candidates.txt || true
         if grep -Fxq "gdm" /iso-work/.gnome-removal.installed-names.txt; then
             echo "gdm" >> /iso-work/.gnome-removal.candidates.txt
         fi
+
+        # final-review fix, Important finding 5: additional non-prefixed
+        # GNOME apps and GNOME-only support packages, confirmed present on
+        # this exact ISO and confirmed by real package name (dnf
+        # repoquery/rpm -qf against this exact live-root, not guessed).
+        # `ptyxis` is DELIBERATELY NOT in this list -- see the
+        # EXEMPT_FROM_REMOVAL check below, which hard-exempts it even if a
+        # future run of this script would otherwise consider it.
+        EXTRA_CANDIDATES=(
+            nautilus                   # org.gnome.Nautilus -- a second "Files", redundant with cutefish-filemanager
+            papers-nautilus             # Nautilus integration extension for papers (see below) -- found as the real blocker to removing nautilus by round 1 of the fixpoint check; removing it alongside papers/nautilus, not hand-picked, same investigation
+            loupe                      # Loupe image viewer
+            snapshot                   # GNOME Snapshot (camera) app
+            baobab                     # GNOME disk usage analyzer
+            papers                     # Papers (current GNOME PDF viewer)
+            xdg-desktop-portal-gnome   # GNOME-specific portal backend, not user-facing
+            gnome-settings-daemon      # GNOME-specific settings daemon, not user-facing
+            gnome-online-accounts      # GNOME-specific online-accounts service, not user-facing
+            gnome-desktop3             # GNOME-only shared library
+            gnome-desktop4             # GNOME-only shared library
+        )
+        for extra in "${EXTRA_CANDIDATES[@]}"; do
+            if grep -Fxq -- "${extra}" /iso-work/.gnome-removal.installed-names.txt; then
+                echo "${extra}" >> /iso-work/.gnome-removal.candidates.txt
+            else
+                echo "    (extra candidate '"'"'${extra}'"'"' is not installed on this ISO -- skipping, not an error)"
+            fi
+        done
         sort -u -o /iso-work/.gnome-removal.candidates.txt /iso-work/.gnome-removal.candidates.txt
+
+        # Hard exemption (final-review ruling, Important finding 5): ptyxis
+        # provides the only terminal on this live/installed desktop (this
+        # project has no replacement terminal yet -- see the existing
+        # backlog item in Estado.md about evaluating a future custom
+        # `terminal` component). Removing the only terminal would leave
+        # the live/installed desktop with no way to open a shell. This is
+        # removed from the candidate set unconditionally, before
+        # verification ever runs, regardless of what a --whatrequires
+        # check would say about it being technically removable.
+        if grep -Fxq "ptyxis" /iso-work/.gnome-removal.candidates.txt; then
+            echo "FATAL: ptyxis landed in the candidate set -- it must never be a candidate (it is this desktop'"'"'s only terminal; see the EXTRA_CANDIDATES comment above)." >&2
+            exit 1
+        fi
+        echo "    (ptyxis is hard-exempted from removal -- only terminal on this desktop, never added as a candidate)"
 
         INITIAL_COUNT="$(wc -l < /iso-work/.gnome-removal.candidates.txt)"
         echo "    initial candidate set (${INITIAL_COUNT} packages: every ^gnome- name + gdm):"

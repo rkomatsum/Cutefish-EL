@@ -55,6 +55,13 @@ ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/
 mkdir -p "${ISO_WORK}"
 
 BASE_URL="https://download.rockylinux.org/pub/rocky/10.3/live/x86_64"
+# final-review fix, Minor finding 14: this is the pin's canonical
+# definition site. The identical literal is duplicated (not derived) in
+# build-live-iso.sh, compute-gnome-removal-set.sh, test-live-boot.sh, and
+# test-live-boot-uefi.sh -- this is a deliberate, already-settled
+# duplication (these are standalone test/build scripts by design), but if
+# you re-pin this to a new base ISO build, you must change it in ALL of
+# those too.
 ISO_BASENAME="Rocky-10.3-Workstation-x86_64-20261112.0.iso"
 ISO_URL="${BASE_URL}/${ISO_BASENAME}"
 CHECKSUM_URL="${BASE_URL}/CHECKSUM"

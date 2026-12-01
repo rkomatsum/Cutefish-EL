@@ -119,7 +119,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/iso-work}"
+# final-review fix, Minor finding 14: this must match OUT_ISO_BASENAME in
+# build-live-iso.sh -- if you change one, change all of them (also
+# duplicated in test-live-boot.sh and test-live-install.sh). Not derived
+# on purpose: this is a standalone test script by design.
 OUT_ISO="${ISO_WORK}/out/Cutefish-EL-10.3-Live-x86_64.iso"
+# final-review fix, Minor finding 14: this must match
+# download-and-verify-iso.sh's ISO_BASENAME -- if you change one, change
+# all of them (also duplicated in build-live-iso.sh,
+# compute-gnome-removal-set.sh, and test-live-boot.sh).
 BASE_ISO_BASENAME="Rocky-10.3-Workstation-x86_64-20261112.0.iso"
 BASE_ISO="${ISO_WORK}/${BASE_ISO_BASENAME}"
 WORK_TREE_DIR="${ISO_WORK}/live-iso-tree"
@@ -357,6 +365,10 @@ podman run --rm \
         [[ "$(grep -c "console=ttyS0" "${GRUB}")" -eq 1 ]] || { echo "FATAL: expected exactly 1 kernel line with console=ttyS0 appended" >&2; exit 1; }
 
         rm -f /iso-work/.test-live-boot-uefi-tmp/live-boot-uefi-variant.iso
+        # final-review fix, Minor finding 14: the -volid literal below must
+        # match NEW_LABEL in build-live-iso.sh -- if you change one, change
+        # all of them (also duplicated in test-live-boot.sh). Not derived
+        # on purpose: this is a standalone test script by design.
         xorriso -indev "/iso-work/${BASE_ISO_BASENAME}" \
                 -outdev /iso-work/.test-live-boot-uefi-tmp/live-boot-uefi-variant.iso \
                 -boot_image any replay \

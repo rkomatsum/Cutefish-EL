@@ -71,10 +71,15 @@
 # documented self-location metadata (grub2_boot_info patching): the
 # file's own embedded LBA field (bytes 12-15), the El Torito
 # boot-info-table checksum (bytes 20-23, the 32-bit sum of all the
-# 32-bit LE words of the file from byte 64 onward -- necessarily
-# different once the LBA field earlier in the file changes), and a
-# GRUB-specific secondary self-location pointer at byte 2548 whose
-# documented meaning is `(this file's own El Torito LBA * 4) + 5`. This
+# 32-bit LE words of the file from byte 64 onward), and a GRUB-specific
+# secondary self-location pointer at byte 2548 whose documented meaning
+# is `(this file's own El Torito LBA * 4) + 5` (final-review correction:
+# the checksum's actual real cause is THIS byte-2548 field changing, not
+# the LBA field at bytes 12-15 -- that LBA field sits BEFORE byte 64, so
+# it is outside the checksum's own byte-64-onward summation range and
+# cannot be what makes the checksum differ; see the correctly-detailed
+# explanation and independent verification of all 3 fields below in Step
+# 4, around the ELTORITO_PATH checks). This
 # is `-boot_image any replay` correctly re-patching the boot image's
 # self-description to match its new position in the relaid-out ISO --
 # required for GRUB's own embedded bootstrap to find its continuation
@@ -117,7 +122,10 @@ ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/
 
 IMAGE="cutefish-el-rpmbuild:latest"
 
-# Must match download-and-verify-iso.sh's (Task 1) pinned basename.
+# Must match download-and-verify-iso.sh's (Task 1) pinned basename --
+# also duplicated (final-review fix, Minor finding 14) in
+# compute-gnome-removal-set.sh, test-live-boot.sh, and
+# test-live-boot-uefi.sh. If you change this, change all of those too.
 BASE_ISO_BASENAME="Rocky-10.3-Workstation-x86_64-20261112.0.iso"
 BASE_ISO="${ISO_WORK}/${BASE_ISO_BASENAME}"
 
@@ -131,10 +139,19 @@ LIVE_ROOT="${ISO_WORK}/live-root"
 WORK_TREE_DIR="${ISO_WORK}/live-iso-tree"
 
 OUT_DIR="${ISO_WORK}/out"
+# This is the canonical definition. final-review fix, Minor finding 14:
+# the same literal filename is duplicated (not derived) in
+# test-live-boot.sh, test-live-boot-uefi.sh, and test-live-install.sh --
+# if you change this, change all of those too.
 OUT_ISO_BASENAME="Cutefish-EL-10.3-Live-x86_64.iso"
 OUT_ISO="${OUT_DIR}/${OUT_ISO_BASENAME}"
 
 OLD_LABEL="Rocky-10-3-Workstation"
+# This is the canonical definition. final-review fix, Minor finding 14:
+# the same literal volume label is duplicated (not derived) in
+# test-live-boot.sh and test-live-boot-uefi.sh (each passes it directly
+# to their own scratch `xorriso -volid`/mkisofs-style check) -- if you
+# change this, change those too.
 NEW_LABEL="Rocky-10-3-Cutefish-Edition"
 OLD_TITLE_SUBSTR="Rocky-Workstation-Live"
 NEW_TITLE_SUBSTR="Cutefish-EL-Live"
@@ -260,6 +277,26 @@ podman run --rm \
             exit 1
         fi
         echo "    OK: appended ESP'"'"'s embedded EFI/BOOT/grub.cfg is byte-identical to the ISO9660 tree copy and carries no CDLABEL/branding text -- it is a generic '"'"'search --file ... configfile'"'"' stub that re-reads boot/grub2/grub.cfg off the real medium at boot time. No independent embedded copy to patch; the Plan 3 mtools fix does not apply to this ISO." >&2
+
+        # final-review fix, Minor finding 15: footgun guard for running
+        # this script standalone (not via the orchestrator) against a
+        # live-root that build-live-rootfs.sh never actually ran against
+        # -- i.e. an unmodified, still-GNOME tree. Repacking THAT into
+        # squashfs.img would remaster a GNOME ISO under the Cutefish-EL
+        # label with no error anywhere in this script. Assert both
+        # markers build-live-rootfs.sh sets (livesys_session="cutefish"
+        # and gdm genuinely absent) before ever repacking.
+        echo "==> Guard: confirming ${LIVE_ROOT} was actually processed by build-live-rootfs.sh before remastering it" >&2
+        if ! grep -qxF "livesys_session=\"cutefish\"" "${LIVE_ROOT}/etc/sysconfig/livesys" 2>/dev/null; then
+            echo "FATAL: ${LIVE_ROOT}/etc/sysconfig/livesys does not read livesys_session=\"cutefish\" -- this does not look like a tree build-live-rootfs.sh actually processed. Refusing to remaster what may still be an unmodified GNOME live-root under the Cutefish-EL label. Run build-live-rootfs.sh (Tasks 3-4) first." >&2
+            exit 1
+        fi
+        GDM_GUARD_CHECK="$(rpm --root="${LIVE_ROOT}" -q gdm 2>&1 || true)"
+        if [[ "${GDM_GUARD_CHECK}" != *"is not installed"* ]]; then
+            echo "FATAL: gdm is still reported installed in ${LIVE_ROOT}: ${GDM_GUARD_CHECK} -- refusing to remaster what may still be an unmodified GNOME live-root under the Cutefish-EL label." >&2
+            exit 1
+        fi
+        echo "    OK: livesys_session=\"cutefish\" is set and gdm is absent -- ${LIVE_ROOT} was processed by build-live-rootfs.sh" >&2
 
         # --- Step 1: repack the squashfs, matching the original'"'"'s own header ---
         echo "==> [Step 1/5] Reading the original LiveOS/squashfs.img'"'"'s own compression header" >&2

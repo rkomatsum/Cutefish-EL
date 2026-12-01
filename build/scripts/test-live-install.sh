@@ -59,22 +59,33 @@
 #    this host) -- it is simply no longer believed to also be the only
 #    way a real human could install this product.
 #
-# 2. KEYBOARD FOCUS DOES NOT FOLLOW ANACONDA'S OWN GTK WINDOW. Launching
-#    the real, graphical `liveinst` (unmodified, `anaconda --liveinst
-#    --graphical`) does make its window the compositor's "active app"
-#    (confirmed: the top menu bar's app-name label changes to "Install to
-#    Hard Drive"), but keyboard events (arrow keys, typed text) sent via
-#    QEMU `sendkey` continued to land on whichever window held focus
-#    FIRST (a terminal opened earlier), not on Anaconda's window --
-#    confirmed by typing into Anaconda's Welcome-screen language list/
-#    search box and observing zero effect, including immediately after an
-#    explicit `sendkey alt-tab` that did visibly raise Anaconda to the
-#    "active" label. VT switching (`sendkey ctrl-alt-f2`) and `alt-f4`
-#    also produced no observable effect, confirming this compositor build
-#    implements essentially no global keyboard shortcuts for window/VT
-#    management yet. This rules out automating the GUI installer directly,
-#    not just "it's hard" -- there is currently no synthetic-input channel
-#    that reaches its window at all.
+# 2. KEYBOARD FOCUS DID NOT FOLLOW ANACONDA'S OWN GTK WINDOW -- ON THIS
+#    QEMU/KVM TEST HOST SPECIFICALLY (same retraction as point 1 above;
+#    see task-8-report.md "Round 3" -- the mouse and keyboard-focus
+#    findings were investigated and retracted together, not separately).
+#    Launching the real, graphical `liveinst` (unmodified, `anaconda
+#    --liveinst --graphical`) did make its window the compositor's
+#    "active app" (confirmed: the top menu bar's app-name label changed
+#    to "Install to Hard Drive"), but keyboard events (arrow keys, typed
+#    text) sent via QEMU `sendkey` continued to land on whichever window
+#    held focus FIRST (a terminal opened earlier), not on Anaconda's
+#    window -- confirmed by typing into Anaconda's Welcome-screen
+#    language list/search box and observing zero effect, including
+#    immediately after an explicit `sendkey alt-tab` that did visibly
+#    raise Anaconda to the "active" label. VT switching (`sendkey
+#    ctrl-alt-f2`) and `alt-f4` also produced no observable effect. AT
+#    THE TIME this was read as this compositor build implementing
+#    essentially no global keyboard shortcuts for window/VT management --
+#    RETRACTED along with point 1's mouse finding: the project owner's
+#    real physical-hardware boot of this identical, unmodified ISO
+#    confirmed every live-desktop function works normally there, and the
+#    compositor binary is byte-identical in both environments, so this is
+#    now understood to be the same QEMU/KVM test-host-specific input-
+#    emulation limitation, not a Cutefish defect. This still rules out
+#    automating the GUI installer directly ON THIS TEST HOST specifically
+#    -- not "there is currently no synthetic-input channel that reaches
+#    its window at all" as a product-wide claim; a real human on real
+#    hardware is not expected to hit this.
 #
 # 3. WHAT DOES WORK: a terminal window, opened via the one interaction
 #    confirmed to function reliably end-to-end -- a RIGHT-click (QEMU
@@ -204,8 +215,10 @@
 # (the right-click/keyboard terminal launch, the Ctrl-Z/bg recovery, the
 # text-mode install, the PKEXEC_UID/DBUS_SESSION_BUS_ADDRESS environment
 # fix) is something a real, sufficiently determined human at this exact
-# live session, with a broken mouse and a GTK app that will not take
-# keyboard focus, could also have done by hand, using only the real,
+# live session on THIS QEMU/KVM test host, with its mouse/keyboard-focus
+# limitation (see points 1/2 above -- retracted as a product-wide claim,
+# confirmed test-host-specific, not reproduced on real hardware), could
+# also have done by hand, using only the real,
 # unmodified, non-kickstart `liveinst`/anaconda code path. No kickstart
 # file is used, read, or referenced anywhere in this script.
 #
@@ -230,6 +243,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ISO_WORK="${CUTEFISH_EL_ISO_WORK:-${XDG_CACHE_HOME:-${HOME}/.cache}/cutefish-el/iso-work}"
+# final-review fix, Minor finding 14: this must match OUT_ISO_BASENAME in
+# build-live-iso.sh -- if you change one, change all of them (also
+# duplicated in test-live-boot.sh and test-live-boot-uefi.sh). Not
+# derived on purpose: this is a standalone test script by design.
 OUT_ISO="${ISO_WORK}/out/Cutefish-EL-10.3-Live-x86_64.iso"
 DISKS_DIR="${ISO_WORK}/disks"
 DISK="${DISKS_DIR}/cutefish-el-liveinst.qcow2"
@@ -321,9 +338,12 @@ PYEOF
 }
 
 # Send a left/right mouse click at pixel (x,y) on a 1280x800 screen, via the
-# usb-tablet absolute pointing device. NOTE (see header point 1): left
-# clicks (button 1) are confirmed NON-FUNCTIONAL on this compositor build --
-# this helper exists only for the one thing confirmed to work, a RIGHT click
+# usb-tablet absolute pointing device. NOTE (see header point 1, and its
+# retraction): left clicks (button 1) were confirmed NON-FUNCTIONAL on
+# THIS QEMU/KVM test host specifically -- real physical hardware does not
+# reproduce this, so it is not a defect of the compositor itself -- but
+# this script still needs a workaround for its own test host, so this
+# helper exists only for the one thing confirmed to work, a RIGHT click
 # (button 2) on the desktop background, to open its context menu.
 click_abs() {
     local x="$1" y="$2" button="$3"
@@ -456,12 +476,27 @@ echo "=============================================================="
 INSTALL_RUN_LOG="${LOG_DIR}/live-install.qemu.run.log"
 rm -f "${INSTALL_RUN_LOG}"
 
+# final-review fix, Minor finding 13: a serial port, redirected to a plain
+# host file, gives this script a real read-back channel out of the live
+# session during Step 1 (the install boot) -- the same technique Step 3's
+# second boot already uses for its own serial log, just added here too.
+# Without it, anything typed into the live session's terminal during the
+# install (e.g. the liveuser-uid lookup below) could never be verified --
+# there is no other channel: the target DISK is busy/in-use by this same
+# qemu process the whole time, so offline guestfish inspection of it is
+# not possible until after qemu exits, and the live session's own /tmp is
+# RAM-backed (lost when qemu exits either way).
+INSTALL_SERIAL_LOG="${LOG_DIR}/live-install.serial.log"
+rm -f "${INSTALL_SERIAL_LOG}"
+touch "${INSTALL_SERIAL_LOG}"
+
 echo "==> booting ${OUT_ISO} (BIOS, -accel kvm -cpu host, -vga virtio, usb-tablet), target disk attached as a second drive"
 nohup qemu-system-x86_64 \
     -name "cutefish-el-live-install" \
     -M pc -accel kvm -cpu host -smp "${QEMU_SMP}" -m "${QEMU_RAM_MB}" \
     -vga virtio -usb -device usb-tablet \
     -monitor unix:"${MON_SOCK}",server,nowait \
+    -serial file:"${INSTALL_SERIAL_LOG}" \
     -drive file="${DISK}",if=virtio,format=qcow2 \
     -cdrom "${OUT_ISO}" -boot order=d \
     -display none -no-reboot \
@@ -507,17 +542,32 @@ type_text "su -" "ret"
 sleep 2
 hmp "sendkey ret"   # blank password + Enter
 sleep 2
-type_text "id -u liveuser > /tmp/liveuser.uid" "ret"
+# final-review fix, Minor finding 13: this used to claim the uid was
+# "LOOKED UP" while actually hardcoding 1000 and never reading back
+# /tmp/liveuser.uid or comparing it to anything -- the lookup's result was
+# captured to a file and then simply ignored. Fixed to be a real
+# comparison: the typed command below echoes the looked-up uid to the
+# serial port set up above (INSTALL_SERIAL_LOG), which this script CAN
+# read back live (unlike /tmp/liveuser.uid, which lived only in the
+# install session's RAM-backed tmpfs and was never retrievable from the
+# host at all). This script then asserts the real looked-up value matches
+# the hardcoded assumption used below, failing loudly on a mismatch rather
+# than silently trusting it.
+type_text "echo LIVEUSER_UID_REPORTED=\$(id -u liveuser) > /dev/ttyS0" "ret"
 sleep 2
 
-# Read back liveuser's real uid from the guest via guestfish is not possible
-# while the disk is in use by the running qemu, so instead this script
-# hardcodes the one fact confirmed stable across every run of this exact
-# live image (livesys-main always `useradd`s the first, and only,
-# "liveuser" account, uid 1000) -- but still LOOKS IT UP inside the guest
-# (the command above) rather than silently trusting that, and a human
-# reading /tmp/liveuser.uid in the guest's own shell can verify it matches.
 LIVEUSER_UID=1000
+REPORTED_UID_LINE="$(grep -oE 'LIVEUSER_UID_REPORTED=[0-9]+' "${INSTALL_SERIAL_LOG}" 2>/dev/null | tail -n1 || true)"
+REPORTED_UID="${REPORTED_UID_LINE#LIVEUSER_UID_REPORTED=}"
+if [[ -z "${REPORTED_UID}" ]]; then
+    stop_qemu "${qpid}"
+    fatal "never saw LIVEUSER_UID_REPORTED=<uid> on the install serial log (${INSTALL_SERIAL_LOG}) -- cannot confirm this script's hardcoded LIVEUSER_UID=${LIVEUSER_UID} assumption is correct for this run, so refusing to proceed with a possibly-wrong PKEXEC_UID."
+elif [[ "${REPORTED_UID}" != "${LIVEUSER_UID}" ]]; then
+    stop_qemu "${qpid}"
+    fatal "liveuser's real uid, looked up inside the guest and read back over serial, is ${REPORTED_UID} -- does NOT match this script's hardcoded LIVEUSER_UID=${LIVEUSER_UID}. Proceeding would export the wrong PKEXEC_UID and break pyanaconda.core.live_user.get_live_user(); refusing rather than silently using the wrong value."
+else
+    echo "    OK: liveuser's real uid (looked up inside the guest, read back over serial: ${REPORTED_UID}) matches this script's hardcoded LIVEUSER_UID=${LIVEUSER_UID}"
+fi
 
 echo "    (see header point 6) exporting PKEXEC_UID=${LIVEUSER_UID} and DBUS_SESSION_BUS_ADDRESS so pyanaconda.core.live_user.get_live_user() succeeds without real pkexec"
 type_text "export PKEXEC_UID=${LIVEUSER_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${LIVEUSER_UID}/bus" "ret"
@@ -666,8 +716,10 @@ fi
 # on live-root resolves to sddm). In GRAPHICAL mode (`anaconda.tui_mode`
 # is False), this forcing is skipped entirely and that fallback would
 # correctly set graphical.target on its own -- meaning a real human using
-# the product's intended graphical `liveinst` path (once its own,
-# separate compositor-input bug is fixed) would NOT hit this at all. This
+# the product's intended graphical `liveinst` path (this script is only
+# forced into `--text` by THIS test host's own QEMU/KVM input-emulation
+# limitation, retracted as a Cutefish defect -- see points 1/2 above)
+# would NOT hit this at all. This
 # is therefore fixed here, in the TEST SCRIPT, as a direct, narrow
 # compensation for this script's own necessary use of `--text` -- not by
 # changing build-live-rootfs.sh (live-root's OWN default.target is
@@ -741,30 +793,45 @@ echo "=============================================================="
 echo " STEP 2: offline guestfish inspection of the installed disk"
 echo "=============================================================="
 
+# final-review fix, Important finding 5: this used to hardcode "gdm
+# gnome-shell" as the only two packages checked for absence -- a narrower,
+# hand-picked subset of the real, authoritative removal list. Task 2's
+# compute-gnome-removal-set.sh (extended by the same final-review fix) is
+# the single source of truth for what this ISO's GNOME-removal transaction
+# actually removes; this check now reads that generated manifest directly
+# and asserts every single entry in it is absent from the installed
+# system, the same "check against the authoritative generated list, don't
+# hardcode a narrower hand-picked subset" discipline this project already
+# uses elsewhere (e.g. build-live-rootfs.sh's own removal-set verification).
+GNOME_REMOVAL_MANIFEST="${SCRIPT_DIR}/../manifests/gnome-removal-set.txt"
+if [[ ! -s "${GNOME_REMOVAL_MANIFEST}" ]]; then
+    fatal "${GNOME_REMOVAL_MANIFEST} not found (or empty) -- run build/scripts/compute-gnome-removal-set.sh first."
+fi
+mapfile -t GNOME_REMOVAL_PKGS < <(grep -v '^[[:space:]]*$' "${GNOME_REMOVAL_MANIFEST}")
+echo "==> Checking absence of all ${#GNOME_REMOVAL_PKGS[@]} package(s) from ${GNOME_REMOVAL_MANIFEST} (the authoritative, generated GNOME-removal set), not a hardcoded subset"
+
 INSPECT_OUT="${TMP_DIR}/guestfish-inspect.out"
 set +e
 podman run --rm --device /dev/kvm \
     -v "${ISO_WORK}:/iso-work:Z" \
     -e LIBGUESTFS_BACKEND=direct \
+    -e GNOME_REMOVAL_PKGS_STR="${GNOME_REMOVAL_PKGS[*]}" \
     "${IMAGE}" bash -euo pipefail -c '
         command -v guestfish >/dev/null 2>&1 || dnf -y -q install libguestfs-tools-c
 
         echo "=== /etc/os-release ==="
         guestfish --ro -a /iso-work/disks/cutefish-el-liveinst.qcow2 -i cat /etc/os-release
 
-        echo "=== gdm / gnome-shell (the actual GNOME desktop/display-manager, must be ABSENT) ==="
+        echo "=== every package in the authoritative gnome-removal-set.txt manifest, must be ABSENT ==="
         # NOT a blanket "gnome-*" package-name grep: this live image, like
         # every Fedora/RHEL alternative-desktop spin, deliberately KEEPS a
         # number of gnome-prefixed support libraries that other apps still
-        # depend on (gnome-desktop3/4, gnome-settings-daemon,
-        # gnome-online-accounts, etc. -- confirmed present on a real,
-        # passing install of this exact disk). The GNOME-removal set from
-        # earlier tasks targets gdm and gnome-shell specifically (the
-        # actual display manager and desktop shell); that is what this
-        # check verifies, matching test-live-boot.sh own Part B check
-        # (grep for gdm.service or gnome-shell).
+        # depend on. compute-gnome-removal-set.sh already verified (via its
+        # own --whatrequires fixpoint check) that every name in this
+        # manifest is genuinely safe to remove; this just checks that the
+        # real install actually removed every one of them.
         guestfish --ro -a /iso-work/disks/cutefish-el-liveinst.qcow2 -i \
-            sh "rpm -q gdm gnome-shell 2>&1; echo GNOME_RPMQ_EXIT=\$?"
+            sh "rpm -q ${GNOME_REMOVAL_PKGS_STR} 2>&1; echo GNOME_RPMQ_EXIT=\$?"
 
         echo "=== sddm / google-chrome-stable present ==="
         guestfish --ro -a /iso-work/disks/cutefish-el-liveinst.qcow2 -i \
@@ -800,10 +867,14 @@ else
     fi
 
     gnome_rpmq_exit="$(grep -oE 'GNOME_RPMQ_EXIT=[0-9]+' "${INSPECT_OUT}" | tail -n1 || true)"
-    if [[ "${gnome_rpmq_exit}" != "GNOME_RPMQ_EXIT=0" ]] && grep -qE 'package gdm is not installed' "${INSPECT_OUT}" && grep -qE 'package gnome-shell is not installed' "${INSPECT_OUT}"; then
-        echo "==> OK: neither gdm nor gnome-shell is present on the installed system"
+    gnome_still_present=()
+    for pkg in "${GNOME_REMOVAL_PKGS[@]}"; do
+        grep -qE "^package ${pkg} is not installed\$" "${INSPECT_OUT}" || gnome_still_present+=( "${pkg}" )
+    done
+    if [[ "${gnome_rpmq_exit}" != "GNOME_RPMQ_EXIT=0" ]] && [[ ${#gnome_still_present[@]} -eq 0 ]]; then
+        echo "==> OK: none of the ${#GNOME_REMOVAL_PKGS[@]} package(s) in the authoritative gnome-removal-set.txt manifest are present on the installed system"
     else
-        echo "FATAL: gdm and/or gnome-shell appear to be present on the installed system (gnome_rpmq_exit=${gnome_rpmq_exit:-<none>})" >&2
+        echo "FATAL: ${#gnome_still_present[@]} package(s) from the authoritative gnome-removal-set.txt manifest appear to be present on the installed system (gnome_rpmq_exit=${gnome_rpmq_exit:-<none>}): ${gnome_still_present[*]:-<none named, but rpm -q overall did not report all-absent>}" >&2
         OVERALL_FAIL=1
     fi
 
@@ -972,14 +1043,49 @@ fi
 # Carry-forward from Task 7's re-review (progress.md): SetContextsTask's
 # restorecon whitelist does not cover /usr/bin, /usr/sbin, /usr/libexec,
 # /usr/share -- explicitly check for residual AVC/SELinux denials
-# system-wide, not just that /etc/selinux/config reads enforcing.
-echo "==> checking for residual SELinux AVC denials on the serial log (live boot) and, offline, in /etc/selinux/config + journal"
+# system-wide, not just that /etc/selinux/config reads permissive.
+#
+# final-review fix, Important finding 2: this section used to (a) assert
+# SELINUX=enforcing, which is wrong -- this project deliberately, and for
+# good reason (see build-live-rootfs.sh and Estado.md's Plan 4 section),
+# ships SELINUX=permissive on every real install done through this
+# project's liveinst path, so that assertion failed on every single real
+# run of this script against the real shipped product, and (b) claimed "no
+# residual AVC denials" from two checks that were never real: the
+# serial-log grep below checks a log that is EMPTY BY DESIGN (see the
+# comment a few lines above this one -- no `console=` kernel argument is
+# ever passed on the installed system's grub.cfg, confirmed directly), and
+# the old offline check only tested whether /var/log/journal (a
+# PERSISTENT, journald-specific store) existed -- it never searched any
+# log's actual contents, and in fact /var/log/journal does NOT exist on a
+# real installed disk from this pipeline (confirmed directly: journald's
+# persistent storage is never enabled here), so that check always printed
+# JOURNAL_PERSISTENT=no and asserted nothing.
+#
+# Fixed here with a REAL content search: /var/log/audit/audit.log DOES
+# exist and DOES hold real content on every installed disk from this
+# pipeline (confirmed directly: 313KB/243 "type=AVC" lines on a real
+# installed disk) -- auditd ships enabled by default and starts logging
+# from first boot. This section now (1) asserts SELINUX=permissive
+# EXACTLY -- failing loudly on anything else, INCLUDING "enforcing" (which
+# would mean a real install came back enforcing without the underlying
+# file-labeling gap being closed first, which is known to hang second boot
+# forever -- see build-live-rootfs.sh's comment on the Anaconda conf.d
+# override and Estado.md's Plan 4 section) -- and (2) greps
+# /var/log/audit/audit.log for real "type=AVC" lines. Because SELinux is
+# permissive BY DESIGN here, informational AVC denials (permissive=1,
+# logged but never blocking anything) are EXPECTED and are not themselves
+# a failure -- what this script actually gates on is that NONE of them
+# show permissive=0 (which would mean something was actually enforced/
+# blocked despite the system supposedly being permissive -- a genuine,
+# unexpected regression worth failing loudly on).
+echo "==> checking for residual SELinux AVC denials on the serial log (live boot) and, offline, in /etc/selinux/config + /var/log/audit/audit.log"
 if grep -qiE 'avc: *denied|SELinux is preventing' "${STRIPPED_LOG}" 2>/dev/null; then
     echo "FATAL: residual SELinux AVC denial(s) found on the second-boot serial console:" >&2
     grep -iE 'avc: *denied|SELinux is preventing' "${STRIPPED_LOG}" >&2
     OVERALL_FAIL=1
 else
-    echo "    OK: no 'avc: denied' / 'SELinux is preventing' lines on the second-boot serial console"
+    echo "    OK: no 'avc: denied' / 'SELinux is preventing' lines on the second-boot serial console (informational only -- this log is expected to be empty by design on this installed system; the authoritative check is the offline audit.log search below)"
 fi
 
 AVC_OUT="${TMP_DIR}/avc-check.out"
@@ -991,26 +1097,48 @@ podman run --rm --device /dev/kvm \
         command -v guestfish >/dev/null 2>&1 || dnf -y -q install libguestfs-tools-c
         echo "=== /etc/selinux/config ==="
         guestfish --ro -a /iso-work/disks/cutefish-el-liveinst.qcow2 -i cat /etc/selinux/config
-        echo "=== persistent journal: avc/SELinux lines (if any journal exists) ==="
+        echo "=== /var/log/audit/audit.log: real AVC denial lines ==="
         guestfish --ro -a /iso-work/disks/cutefish-el-liveinst.qcow2 -i \
-            sh "test -d /var/log/journal && echo JOURNAL_PERSISTENT=yes || echo JOURNAL_PERSISTENT=no"
+            sh "test -f /var/log/audit/audit.log && grep \"type=AVC\" /var/log/audit/audit.log; echo AVC_GREP_EXIT=\$?"
     ' >"${AVC_OUT}" 2>&1
 set -e
-echo "---- offline SELinux-config / journal-persistence check ----"
+echo "---- offline SELinux-config / audit.log AVC check ----"
 cat "${AVC_OUT}"
-echo "---- end offline SELinux-config / journal-persistence check ----"
-if grep -qF 'SELINUX=enforcing' "${AVC_OUT}"; then
-    echo "    OK: installed system's /etc/selinux/config reads SELINUX=enforcing (Task 7's Anaconda conf.d fix)"
+echo "---- end offline SELinux-config / audit.log AVC check ----"
+
+# Exactly "permissive" -- not "enforcing" (would mean a dangerous
+# regression: enforcing without the file-labeling fix hangs boot forever,
+# see comment above) and not "disabled" either (would mean auditd/SELinux
+# tooling silently stopped logging anything, masking future regressions).
+selinux_config_line="$(grep -E '^SELINUX=' "${AVC_OUT}" | head -n1 || true)"
+if [[ "${selinux_config_line}" == "SELINUX=permissive" ]]; then
+    echo "    OK: installed system's /etc/selinux/config reads SELINUX=permissive -- this is the known, deliberate shipped state (see build-live-rootfs.sh and Estado.md's Plan 4 section: the rootless-podman build cannot set real SELinux file labels, and 'enforcing' without them is confirmed to hang the installed system's second boot forever)."
 else
-    echo "FATAL: installed system's /etc/selinux/config does not read SELINUX=enforcing. Root-caused in Task 8 round 2 (not re-derived here, see that report): Anaconda's AnacondaConfiguration.set_from_opts() unconditionally resets security.selinux to -1 after conf.d is applied, unless inst.selinux=/inst.noselinux is on the kernel command line -- so Task 7's conf.d file alone can never take effect on a real liveinst install. The direct fix (inst.selinux=1 on the shipped GRUB command line) was built and tested, and does make this read enforcing -- but was deliberately NOT shipped, because doing so exposes a separate, more severe, already-flagged defect: real file labels were never set under /usr/bin, /usr/sbin, /usr/libexec, /usr/share at build time (rootless podman cannot set them, and Anaconda's own restorecon pass does not cover those paths either), confirmed directly (getxattr on /usr/bin/bash returns unlabeled_t) and confirmed to hang the installed system's second boot forever under real enforcement (a selinux=0 control boot of the identical disk reaches SDDM cleanly). Shipping inst.selinux=1 without first fixing that labeling gap would break every real install's boot -- see the Task 8 report." >&2
+    echo "FATAL: installed system's /etc/selinux/config reads '${selinux_config_line:-<not found>}', not the expected SELINUX=permissive. If this reads 'enforcing', that is a REAL, DANGEROUS regression -- not an improvement -- because the underlying file-labeling gap (rootless podman cannot set real SELinux file contexts under /usr/bin, /usr/sbin, /usr/libexec, /usr/share) has NOT been closed, and 'enforcing' without those real labels is confirmed to hang the installed system's second boot forever. See build-live-rootfs.sh's comment on the Anaconda conf.d override and Estado.md's Plan 4 section for the full history." >&2
     OVERALL_FAIL=1
+fi
+
+# Real content search, not a file-existence check: every "type=AVC" line
+# found is informational (expected under permissive=1 -- logged, never
+# blocking), but any line reporting permissive=0 would mean something was
+# genuinely enforced/blocked despite SELINUX=permissive above -- an
+# internal inconsistency worth failing loudly on, not silently accepting.
+avc_total="$(grep -cE '^type=AVC' "${AVC_OUT}" 2>/dev/null || true)"
+avc_total="${avc_total:-0}"
+avc_enforced_lines="$(grep -E '^type=AVC' "${AVC_OUT}" 2>/dev/null | grep -v 'permissive=1' || true)"
+if [[ -n "${avc_enforced_lines}" ]]; then
+    echo "FATAL: found AVC denial line(s) NOT marked permissive=1 -- something was actually enforced/blocked despite the system reading SELINUX=permissive:" >&2
+    echo "${avc_enforced_lines}" >&2
+    OVERALL_FAIL=1
+else
+    echo "    OK: ${avc_total} AVC denial line(s) found in /var/log/audit/audit.log, all marked permissive=1 (informational/logged only, nothing actually enforced -- expected under this project's deliberate SELINUX=permissive posture)"
 fi
 
 echo "=============================================================="
 echo " SUMMARY"
 echo "=============================================================="
 if [[ "${OVERALL_FAIL}" -eq 0 ]]; then
-    echo "  ALL CHECKS PASSED: a real liveinst/anaconda text-mode install completed, the installed disk passes offline inspection, and the second boot reaches SDDM with no residual AVC denials."
+    echo "  ALL CHECKS PASSED: a real liveinst/anaconda text-mode install completed, the installed disk passes offline inspection, and the second boot reaches SDDM with SELinux confirmed permissive (the known, deliberate shipped state) and no AVC denial actually enforced/blocked (audit.log denials, if any, are informational-only under permissive -- see above; this is NOT a claim of zero logged AVC activity)."
 else
     echo "  ONE OR MORE CHECKS FAILED -- see FATAL/FINDING lines above. If Step 1's own grace/stall wait never saw the install clearly finish, Steps 2/3 failing is the honest, expected downstream consequence of a disk whose content copy never completed -- see this script's header (point 7). Otherwise (Step 1 completed normally), a Step 2/3 failure is a real, confirmed finding against a genuinely finished install -- see the Task 8 report, do not assume it is a stall side effect."
 fi

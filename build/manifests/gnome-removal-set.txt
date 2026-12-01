@@ -1,4 +1,6 @@
+baobab
 gdm
+gnome-autoar
 gnome-bluetooth
 gnome-bluetooth-libs
 gnome-browser-connector
@@ -24,3 +26,9 @@ gnome-system-monitor
 gnome-text-editor
 gnome-tour
 gnome-user-docs
+loupe
+nautilus
+papers
+papers-nautilus
+snapshot
+xdg-desktop-portal-gnome
