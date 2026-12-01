@@ -31,22 +31,33 @@
 # because every one of them shapes a design decision below that would
 # otherwise look arbitrary.
 #
-# 1. THE MOUSE DOES NOT WORK. QEMU's HMP `mouse_move`/`mouse_button`
-#    commands were sent against a `-device usb-tablet` (absolute
-#    pointing device, confirmed selected and active via `info mice`).
-#    Direct calibration (move to several distinct target pixels, screendump,
-#    visually read where the rendered cursor actually appears once a real
-#    app with a visible cursor was on screen) showed the cursor NEVER
-#    moves from the screen's exact centre (640,400 of 1280x800),
-#    regardless of the commanded absolute coordinate. Clicks at computed
-#    dock-icon/button positions (open Settings, open the Artcraft
-#    Launcher, select a GTK Welcome-screen list item, dismiss a context
-#    menu by clicking outside it) all had zero effect, reproducibly.
-#    `cutefish-compositor` (a custom weston-based shell) simply does not
-#    move the pointer in response to this input path on this build.
-#    xdotool/wmctrl/ydotool/wtype/swaymsg are not installed in live-root
-#    (checked directly against the shipped squashfs), so there is no
-#    in-guest CLI fallback for pointer control either.
+# 1. THE MOUSE DOES NOT WORK -- ON THIS QEMU/KVM TEST HOST SPECIFICALLY.
+#    QEMU's HMP `mouse_move`/`mouse_button` commands were sent against a
+#    `-device usb-tablet` (absolute pointing device, confirmed selected
+#    and active via `info mice`). Direct calibration (move to several
+#    distinct target pixels, screendump, visually read where the rendered
+#    cursor actually appears once a real app with a visible cursor was on
+#    screen) showed the cursor NEVER moves from the screen's exact centre
+#    (640,400 of 1280x800), regardless of the commanded absolute
+#    coordinate. Clicks at computed dock-icon/button positions (open
+#    Settings, open the Artcraft Launcher, select a GTK Welcome-screen
+#    list item, dismiss a context menu by clicking outside it) all had
+#    zero effect, reproducibly. xdotool/wmctrl/ydotool/wtype/swaymsg are
+#    not installed in live-root (checked directly against the shipped
+#    squashfs), so there is no in-guest CLI fallback for pointer control
+#    either.
+#    CORRECTION (see task-8-report.md "Round 3"): this was initially
+#    (wrongly) attributed to a genuine `cutefish-compositor` bug. The
+#    project owner later booted this identical, unmodified ISO on real
+#    physical hardware and confirmed the mouse and every live-desktop
+#    function work normally there. Since the compositor binary is
+#    byte-identical in both environments, this is now understood to be a
+#    limitation specific to THIS QEMU/KVM test host's input emulation
+#    (virtio-input/seat-assignment), not a Cutefish defect. The
+#    `--text`-mode automation approach below remains the right call for
+#    THIS script's own purpose (a scriptable, non-interactive test run on
+#    this host) -- it is simply no longer believed to also be the only
+#    way a real human could install this product.
 #
 # 2. KEYBOARD FOCUS DOES NOT FOLLOW ANACONDA'S OWN GTK WINDOW. Launching
 #    the real, graphical `liveinst` (unmodified, `anaconda --liveinst
@@ -679,14 +690,21 @@ fi
 # mouse (`mouse_set 2`, repeated relative deltas) was tested too, for a
 # complete comparison: also zero movement. Keyboard input was re-verified
 # working correctly in the same session (`echo ok` typed and executed
-# normally) to rule out a totally dead input path. Conclusion: this is a
-# genuine Cutefish compositor bug (most likely in cutefish-compositor's
-# own pointer/seat handling, or how it assigns keyboard focus to
-# newly-mapped xdg-toplevel surfaces -- not investigated further, fixing
-# compositor code is a Plan 1/2-era component far outside this plan's
-# scope), not a QEMU test-harness configuration gap. See the Task 8
-# report for the full writeup; this is reported as a serious, standalone
-# finding for the project owner, separately from the two bugs below.
+# normally) to rule out a totally dead input path. AT THE TIME, this was
+# concluded to be a genuine Cutefish compositor bug.
+#
+# RETRACTED: the project owner subsequently booted this identical,
+# unmodified ISO on real physical hardware (a real monitor, a real mouse,
+# no QEMU/KVM) and confirmed the mouse works normally and every
+# live-desktop function is active and working there. Since the
+# compositor is byte-identical in both environments, a real compositor
+# defect would have reproduced on real hardware too -- it did not. The
+# correct conclusion is that every input variant tried above exercised
+# QEMU's own HID emulation on THIS test host, not Cutefish's pointer/seat
+# handling in general -- a QEMU/KVM-host-specific limitation of this
+# task's test environment, not a Cutefish bug, and not a Plan 1/2-era
+# defect needing a fix. See task-8-report.md "Round 3" for the full
+# correction and what it does/doesn't change for Bug 1 and Bug 2 below.
 # -----------------------------------------------------------------------
 echo "==> checking/compensating installed default.target (see comment above -- forced to multi-user.target by this script's required use of --text, not a product bug in the normal graphical path)"
 DEFAULT_TARGET_PRECHECK_OUT="${TMP_DIR}/default-target-precheck.out"
