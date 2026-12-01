@@ -15,10 +15,13 @@ tree (it stays reachable in git history, commit `6e36391` and earlier).
 
 1. `build/scripts/build-all.sh` builds this project's own RPMs and vendors the EPEL closure and `artcraft-launcher` into `build/repo-staging/`. It also signs the repo and runs the clean-room install gate.
 2. `build/scripts/build-live-iso-all.sh` builds the Live ISO end to end. It is a thin orchestrator — no logic of its own beyond sequencing, hard-failing on the first stage that fails:
-   1. `download-and-verify-iso.sh` — downloads and cryptographically verifies the pinned Rocky Linux 10.3 Workstation Live base ISO.
-   2. `compute-gnome-removal-set.sh` — unpacks the live root and computes the verified GNOME/gdm removal set.
-   3. `build-live-rootfs.sh` — removes GNOME from the live root and layers in the Cutefish-EL desktop (Cutefish + SDDM + Chrome), using the `livesys-cutefish` session script.
-   4. `build-live-iso.sh` — repacks `LiveOS/squashfs.img`, patches branding, and remasters the final ISO with `xorriso`.
+   1. `vendor-google-chrome.sh` — vendors the pinned `google-chrome-stable` RPM into `build/repo-staging/`.
+   2. `vendor-appstream-crb-runtime.sh` — vendors the baseos/appstream/crb runtime closure (pinned replay by default) into `build/repo-staging/`.
+   3. `sign-repo.sh` — (re-)signs and indexes `build/repo-staging/`, so the RPMs the two vendor stages above just staged are covered by a valid signature too. This is a second run of the same script `build-all.sh` already runs after its own vendoring steps; see that script's header for why Chrome and the AppStream/CRB closure aren't vendored there and have to be vendored (and the repo re-signed) here instead.
+   4. `download-and-verify-iso.sh` — downloads and cryptographically verifies the pinned Rocky Linux 10.3 Workstation Live base ISO.
+   5. `compute-gnome-removal-set.sh` — unpacks the live root and computes the verified GNOME/gdm removal set.
+   6. `build-live-rootfs.sh` — removes GNOME from the live root and layers in the Cutefish-EL desktop (Cutefish + SDDM + Chrome), using the `livesys-cutefish` session script. This is the step whose `dnf install google-chrome-stable` needs stages 1-3 above to have already run.
+   7. `build-live-iso.sh` — repacks `LiveOS/squashfs.img`, patches branding, and remasters the final ISO with `xorriso`.
 
    Output: `${CUTEFISH_EL_ISO_WORK}/out/Cutefish-EL-10.3-Live-x86_64.iso`.
 3. Optional verification, in this order. Each needs the previous build step's output:
@@ -30,9 +33,9 @@ tree (it stays reachable in git history, commit `6e36391` and earlier).
 
 ### Refreshing the AppStream/CRB closure
 
-`build-all.sh` replays the pinned lock-file `build/manifests/appstream-crb-vendor.expected.txt`. If Rocky's mirrors have moved past a pinned build, the replay fails on purpose. In that case, run `build/scripts/vendor-appstream-crb-runtime.sh --refresh`, review the lock-file diff and commit it. `--refresh` is safe to re-run as often as needed. It moves the previous closure out of staging before resolving, deletes RPMs that are no longer needed, and verifies that staging matches the new lock-file. You no longer need to delete previously vendored RPMs by hand.
+`build-live-iso-all.sh` replays the pinned lock-file `build/manifests/appstream-crb-vendor.expected.txt` (via `vendor-appstream-crb-runtime.sh`, its second stage — see "Run order" above). If Rocky's mirrors have moved past a pinned build, the replay fails on purpose. In that case, run `build/scripts/vendor-appstream-crb-runtime.sh --refresh`, review the lock-file diff and commit it. `--refresh` is safe to re-run as often as needed. It moves the previous closure out of staging before resolving, deletes RPMs that are no longer needed, and verifies that staging matches the new lock-file. You no longer need to delete previously vendored RPMs by hand.
 
-`vendor-google-chrome.sh` only downloads Chrome if the pinned build is not already staged. Google's URL always serves the current stable build. Re-pinning to a new build is a deliberate change to the script.
+`vendor-google-chrome.sh` (`build-live-iso-all.sh`'s first stage) only downloads Chrome if the pinned build is not already staged. Google's URL always serves the current stable build. Re-pinning to a new build is a deliberate change to the script.
 
 ### Disk space (`CUTEFISH_EL_ISO_WORK`)
 

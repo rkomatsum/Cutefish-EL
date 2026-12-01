@@ -2,21 +2,59 @@
 # build-live-iso-all.sh
 #
 # Thin orchestrator for the Plan 4 Live-ISO pipeline, in the same run_stage
-# style as build/scripts/build-iso-all.sh (Plan 3's orchestrator).
+# style as build/scripts/build-iso-all.sh (Plan 3's orchestrator, now
+# retired).
 # Produces ${CUTEFISH_EL_ISO_WORK}/out/Cutefish-EL-10.3-Live-x86_64.iso.
 #
 # Stage order:
 #   0. Remove any stale ${CUTEFISH_EL_ISO_WORK}/live-root (clean-room start;
 #      see the comment above the first run_stage call).
-#   1. download-and-verify-iso.sh     -- download and cryptographically verify
+#   1. vendor-google-chrome.sh        -- vendor the pinned google-chrome-stable
+#      vendor-appstream-crb-runtime.sh   RPM and the baseos/appstream/crb
+#      sign-repo.sh                      closure build-live-rootfs.sh's `dnf
+#                                        install` needs, then (re-)sign and
+#                                        index build/repo-staging/ so both
+#                                        newly-staged sets are covered by a
+#                                        valid signature (final-review fix,
+#                                        Critical finding: the retired Plan 3
+#                                        orchestrator build-iso-all.sh used to
+#                                        run these three stages, but they were
+#                                        never carried over here when Plan 4
+#                                        replaced it, so a fresh clone's
+#                                        build/repo-staging/ had nothing for
+#                                        google-chrome-stable to resolve
+#                                        against and build-live-rootfs.sh's
+#                                        `dnf install google-chrome-stable`
+#                                        failed outright). build-all.sh's own
+#                                        pipeline (the RPM-building half of
+#                                        the project) never vendors Chrome or
+#                                        the AppStream/CRB closure either --
+#                                        see its header -- so this is the
+#                                        first point in the full pipeline
+#                                        where they belong. All three scripts
+#                                        are safe to run again even if an
+#                                        earlier build-all.sh run already
+#                                        signed the repo: vendor-google-
+#                                        chrome.sh skips re-downloading an
+#                                        already-pinned/already-staged build,
+#                                        vendor-appstream-crb-runtime.sh's
+#                                        default (pinned-replay) mode is a
+#                                        deterministic re-download of its
+#                                        lock-file, and sign-repo.sh reuses
+#                                        the existing release key and
+#                                        `--resign`s (not `--addsign`s) every
+#                                        staged RPM, so re-running it after
+#                                        new RPMs have been staged is exactly
+#                                        the intended use, not a hazard.
+#   2. download-and-verify-iso.sh     -- download and cryptographically verify
 #                                        the base Rocky Linux 10.3 Workstation
 #                                        Live ISO (Task 1).
-#   2. compute-gnome-removal-set.sh   -- unpack live-root and compute the
+#   3. compute-gnome-removal-set.sh   -- unpack live-root and compute the
 #                                        verified GNOME/gdm removal set
 #                                        (Task 2).
-#   3. build-live-rootfs.sh           -- strip GNOME from live-root and layer
+#   4. build-live-rootfs.sh           -- strip GNOME from live-root and layer
 #                                        in the Cutefish-EL desktop (Tasks 3-4).
-#   4. build-live-iso.sh              -- repack squashfs.img, patch branding,
+#   5. build-live-iso.sh              -- repack squashfs.img, patch branding,
 #                                        and remaster the final Live ISO
 #                                        (Task 5).
 #
@@ -63,6 +101,10 @@ if [[ -e "${LIVE_ROOT}" ]]; then
         exit 1
     fi
 fi
+
+run_stage "vendor google-chrome-stable into repo-staging"               "${SCRIPT_DIR}/vendor-google-chrome.sh"
+run_stage "vendor the AppStream/CRB runtime closure into repo-staging" "${SCRIPT_DIR}/vendor-appstream-crb-runtime.sh"
+run_stage "sign and index the repo (covers the newly-staged RPMs above)" "${SCRIPT_DIR}/sign-repo.sh"
 
 run_stage "download and verify the base Rocky 10.3 Workstation Live ISO" "${SCRIPT_DIR}/download-and-verify-iso.sh"
 run_stage "compute the GNOME removal set"                               "${SCRIPT_DIR}/compute-gnome-removal-set.sh"
